@@ -17,6 +17,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 // Message-id constants (mirrored in android/.../Protocol.kt).
 // =====================================================================
 
+/// `HELLO_ANDROID.protocol_version` from clients whose pen `leave` phase
+/// means the pen really left proximity. Version 0 clients also send `leave`
+/// for the `HOVER_EXIT` Android emits right before every touch-down, so the
+/// server must not treat their leave as "all barrel buttons released".
+pub const CLIENT_PROTOCOL_REAL_LEAVE: u8 = 1;
+
 /// Server → client: handshake reply with negotiated stream parameters.
 pub const MSG_HELLO_PC: u8 = 0x01;
 /// Server → client: codec-specific decoder configuration (csd-0).

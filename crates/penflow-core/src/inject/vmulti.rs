@@ -119,7 +119,7 @@ pub const VMULTI_PRESSURE_MAX_EXTENDED: u16 = 16383;
 /// responsible for the affine mapping from tablet-side normalized
 /// coordinates onto `[0, VMULTI_LOGICAL_MAX]` over the destination
 /// screen (see `coords::AffineTransform`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VMultiPenSample {
     pub x: u16,
     pub y: u16,

@@ -1,0 +1,28 @@
+[package]
+name = "penflow-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Penflow test harness: fake tablet client, input-trace replay, headless sessions."
+publish = false
+
+[dependencies]
+penflow-core = { path = "../penflow-core" }
+penflow-protocol = { path = "../penflow-protocol" }
+penflow-server = { path = "../penflow-server" }
+penflow-transport = { path = "../penflow-transport" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_WindowsAndMessaging",
+] }

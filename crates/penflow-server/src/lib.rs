@@ -7,13 +7,15 @@
 
 #![deny(missing_docs)]
 
+pub mod leave_filter;
 #[cfg(windows)]
 pub mod session;
+pub mod trace;
 #[cfg(windows)]
 pub mod vdd;
 
 #[cfg(windows)]
-pub use session::{Session, SessionConfig, SessionError, SessionEvent};
+pub use session::{InjectorFactory, Session, SessionConfig, SessionError, SessionEvent};
 #[cfg(windows)]
 pub use vdd::{install_driver, uninstall_driver, VddController, VddError};
 

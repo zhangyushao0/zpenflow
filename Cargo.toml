@@ -5,6 +5,7 @@ members = [
     "crates/penflow-transport",
     "crates/penflow-core",
     "crates/penflow-server",
+    "crates/penflow-sim",
     "apps/penflow-gui/src-tauri",
 ]
 

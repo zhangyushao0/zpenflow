@@ -1,0 +1,7 @@
+[
+  {"pen": "hover", "x": 0.50, "y": 0.50},
+  {"pen": "hover", "x": 0.50, "y": 0.50, "buttons": 1},
+  {"pen": "down", "x": 0.50, "y": 0.50, "p": 0.4, "buttons": 1},
+  {"pen": "move", "x": 0.55, "y": 0.52, "p": 0.4, "buttons": 1},
+  {"disconnect": true}
+]

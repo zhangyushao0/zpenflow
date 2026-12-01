@@ -27,6 +27,9 @@ pub mod binding;
 pub mod coords;
 
 #[cfg(windows)]
+pub mod model;
+
+#[cfg(windows)]
 pub mod win_ink;
 
 #[cfg(windows)]

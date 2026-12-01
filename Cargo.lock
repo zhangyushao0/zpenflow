@@ -2168,6 +2168,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "penflow-sim"
+version = "0.1.4"
+dependencies = [
+ "penflow-core",
+ "penflow-protocol",
+ "penflow-server",
+ "penflow-transport",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "penflow-transport"
 version = "0.1.4"
 dependencies = [

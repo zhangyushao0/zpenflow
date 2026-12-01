@@ -1,0 +1,13 @@
+[
+  {"pen": "hover", "x": 0.50, "y": 0.50},
+  {"pen": "hover", "x": 0.50, "y": 0.50, "buttons": 1},
+  {"wait_ms": 300},
+  {"pen": "leave", "x": 0.50, "y": 0.50, "buttons": 1},
+  {"pen": "down", "x": 0.50, "y": 0.50, "p": 0.3, "buttons": 1},
+  {"pen": "up", "x": 0.50, "y": 0.50, "buttons": 1},
+  {"pen": "hover", "x": 0.50, "y": 0.50, "buttons": 1},
+  {"wait_ms": 300},
+  {"pen": "hover", "x": 0.50, "y": 0.50},
+  {"pen": "leave", "x": 0.50, "y": 0.50},
+  {"goodbye": true}
+]

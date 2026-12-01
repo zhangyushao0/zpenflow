@@ -475,6 +475,9 @@ fn build_session_config(settings: &SharedSettings) -> SessionConfig {
         // Disable-touch is exposed only in the Duplicate options card.
         disable_touch: s.disable_touch && matches!(s.topology, settings::TopologyMode::Duplicate),
         pen_profile: build_pen_profile(&s.bindings),
+        injector_factory: None,
+        // Opt-in input recording for bug reports; see penflow-server::trace.
+        input_trace: std::env::var_os("PENFLOW_INPUT_TRACE").map(Into::into),
     }
 }
 
