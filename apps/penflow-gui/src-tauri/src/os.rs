@@ -48,6 +48,37 @@ mod imp {
         std::env::current_exe()
     }
 
+    /// Whether the no-UAC admin task may point at this exe: only when it
+    /// lives under Program Files, which normal users can't write to. A
+    /// task pointing at a user-writable exe would hand elevation to any
+    /// process that replaces the file.
+    pub fn admin_task_allowed() -> bool {
+        use windows::Win32::UI::Shell::{
+            FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+        };
+        let Ok(exe) = current_exe() else {
+            return false;
+        };
+        let roots: Vec<PathBuf> = [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86]
+            .iter()
+            .filter_map(|id| unsafe {
+                let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+                let s = p.to_string().ok();
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                s.map(PathBuf::from)
+            })
+            .collect();
+        let ok = super::is_inside_any(&exe, &roots);
+        if !ok {
+            eprintln!(
+                "[gui] {} is not under Program Files: no admin scheduled task, \
+                 run-as-admin elevates through UAC",
+                exe.display()
+            );
+        }
+        ok
+    }
+
     pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
         unsafe {
             let subkey = to_wide(RUN_KEY);
@@ -382,6 +413,9 @@ mod imp {
     pub fn has_admin_task() -> bool {
         false
     }
+    pub fn admin_task_allowed() -> bool {
+        false
+    }
     pub fn create_admin_task(_with_logon_trigger: bool) -> std::io::Result<()> {
         Err(std::io::Error::other(
             "admin task only implemented on Windows",
@@ -403,6 +437,30 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// Is `path` inside one of `roots`? Compares whole path components,
+/// case-insensitively (Windows paths), so `C:\Program Files Evil\x.exe`
+/// is not inside `C:\Program Files`. Paths with `..` never count.
+pub fn is_inside_any(path: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    fn norm(p: &Path) -> Option<PathBuf> {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::ParentDir => return None,
+                Component::CurDir => {}
+                c => out.push(c.as_os_str().to_string_lossy().to_lowercase()),
+            }
+        }
+        Some(out)
+    }
+    let Some(p) = norm(path) else {
+        return false;
+    };
+    roots.iter().filter_map(|r| norm(r)).any(|r| {
+        r.components().any(|c| matches!(c, Component::Normal(_))) && p.starts_with(&r) && p != r
+    })
+}
 
 /// Task Scheduler definition for the "run as administrator" task.
 ///
@@ -463,6 +521,39 @@ pub fn admin_task_xml(exe: &str, user: &str, with_logon_trigger: bool) -> String
 </Task>
 "#
     )
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::is_inside_any;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn only_exes_under_program_files_count() {
+        let roots = [
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+        let yes = [
+            r"C:\Program Files\Penflow\penflow-gui.exe",
+            r"c:\program files\Penflow\penflow-gui.exe",
+            r"C:\Program Files (x86)\Penflow\penflow-gui.exe",
+        ];
+        let no = [
+            r"C:\Users\me\AppData\Local\Penflow\penflow-gui.exe",
+            r"C:\repo\zpenflow\target\release\penflow-gui.exe",
+            r"C:\Program Files Evil\penflow-gui.exe",
+            r"C:\Program Files\..\Users\me\penflow-gui.exe",
+            r"C:\Program Files",
+            r"D:\Program Files\Penflow\penflow-gui.exe",
+        ];
+        for p in yes {
+            assert!(is_inside_any(Path::new(p), &roots), "{p}");
+        }
+        for p in no {
+            assert!(!is_inside_any(Path::new(p), &roots), "{p}");
+        }
+    }
 }
 
 #[cfg(test)]
