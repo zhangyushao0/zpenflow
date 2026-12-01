@@ -670,9 +670,18 @@ mod tests {
             .clone();
         let adapter = mon.open_adapter(&factory).expect("adapter");
         let ctx = D3d11Context::create_on_adapter(adapter).expect("d3d11");
+        // Same device for capture and encode, exactly like `Engine::start`
+        // (`ctx.clone()`). A second device made the pipeline use DDA textures
+        // across devices: undefined behaviour that crashed this test with an
+        // access violation on HDR desktops.
+        let capturer = DxgiCapturer::new(ctx.clone(), mon).expect("capturer");
+        // Sized by the captured frames, like `Engine::start`. (This used to
+        // crop to 1920x1080, which only "worked" because copying a frame of
+        // another size silently did nothing; the pipeline now rejects it.)
+        let (width, height) = capturer.output_size();
         let cfg = PipelineConfig {
-            width: mon.width.min(1920),
-            height: mon.height.min(1080),
+            width,
+            height,
             fps: 60,
             acquire_timeout: Duration::from_millis(50),
             packet_queue_capacity: 16,
@@ -693,11 +702,6 @@ mod tests {
             input_format: PixelFormat::Nv12,
         };
         let encoder = backend.make_session(&ctx, session_cfg).expect("session");
-        // Same device for capture and encode, exactly like `Engine::start`
-        // (`ctx.clone()`). A second device made the pipeline use DDA textures
-        // across devices: undefined behaviour that crashed this test with an
-        // access violation on HDR desktops.
-        let capturer = DxgiCapturer::new(ctx.clone(), mon).expect("capturer");
 
         let pipeline = Pipeline::start(ctx, capturer, conv, encoder, cfg).expect("start");
         // Force an IDR very early so we don't depend on the encoder's natural
