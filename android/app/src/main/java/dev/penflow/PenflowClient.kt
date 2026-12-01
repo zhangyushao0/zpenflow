@@ -8,6 +8,7 @@ import android.view.Surface
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -40,7 +41,16 @@ class PenflowClient(
         data class Error(val message: String) : State()
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Backstop: an exception escaping any session coroutine must end that
+    // session, never the process (the default handler kills the app).
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO +
+            CoroutineExceptionHandler { _, t -> Log.e(TAG, "uncaught in client scope", t) }
+    )
+
+    /** True only while a session is up; input arriving otherwise is dropped
+     *  instead of being queued and replayed into the next session. */
+    @Volatile private var sessionLive = false
     private var socket: LocalSocket? = null
     private var output: DataOutputStream? = null
     private var decoder: VideoDecoder? = null
@@ -164,6 +174,7 @@ class PenflowClient(
     /** Tear down per-session jobs / streams without exiting the
      *  reconnect loop. Safe to call multiple times. */
     private fun cleanupSessionState() {
+        sessionLive = false
         touchSendJob?.cancel(); touchSendJob = null
         penSendJob?.cancel(); penSendJob = null
         timeSyncJob?.cancel(); timeSyncJob = null
@@ -254,6 +265,11 @@ class PenflowClient(
                         decoder = it
                     }
                 }
+                // Anything queued before this session (e.g. strokes drawn
+                // while disconnected) must not be replayed into it.
+                while (penChannel.tryReceive().isSuccess) { }
+                while (touchChannel.tryReceive().isSuccess) { }
+                sessionLive = true
                 onState(State.Connected(hello.width, hello.height, hello.fps))
 
                 // 5. read frames forever (this is the session lifetime —
@@ -261,7 +277,17 @@ class PenflowClient(
                 //    returns when the session genuinely ends; see the
                 //    reconnect loop in `connect()` which expects exactly
                 //    that semantic).
-                val rJob = scope.launch { readLoop(input, dec) }
+                val rJob = scope.launch {
+                    // EOF / socket errors end the session (the reconnect
+                    // loop takes over); they must not escape the coroutine.
+                    try {
+                        readLoop(input, dec)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.i(TAG, "read loop ended: ${t.javaClass.simpleName}: ${t.message}")
+                    }
+                }
                 readerJob = rJob
 
                 // 6. start periodic time-sync ping (1 Hz)
@@ -382,12 +408,14 @@ class PenflowClient(
      * to preserve FIFO order on the wire.
      */
     fun sendPenEvent(s: PenInputCapture.PenSample) {
+        if (!sessionLive) return
         val r = penChannel.trySend(s)
         if (r.isFailure) Log.w(TAG, "pen channel rejected sample (closed?)")
     }
 
     /** Called from MotionEvent dispatch thread; just enqueues. */
     fun sendTouchSnapshot(snap: TouchInputCapture.TouchSnapshot) {
+        if (!sessionLive) return
         val r = touchChannel.trySend(snap)
         if (r.isFailure) Log.w(TAG, "touch channel rejected snapshot (closed?)")
     }

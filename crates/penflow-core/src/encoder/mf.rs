@@ -28,6 +28,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 
 use crate::d3d11::D3d11Context;
+use crate::error::ApiContext;
 use crate::error::{EngineError, EngineResult};
 
 use super::{Codec, EncodeSession, EncodedPacket, EncoderBackend, PixelFormat, SessionConfig};
@@ -40,7 +41,7 @@ fn ensure_mf_started() -> EngineResult<()> {
     if MF_INITIALIZED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
+    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).api("MFStartup")? };
     Ok(())
 }
 
@@ -84,6 +85,8 @@ pub struct MfSession {
     transform: IMFTransform,
     codec_api: ICodecAPI,
     event_gen: IMFMediaEventGenerator,
+    /// Shuts the MFT down if a blocking event wait hangs (see `stall`).
+    stall: super::stall::StallWatch,
     /// Held so the device manager outlives the MFT.
     _dev_mgr: IMFDXGIDeviceManager,
     /// Filled with VPS+SPS+PPS bytes when we observe the first IDR.
@@ -130,7 +133,11 @@ impl MfSession {
         //    match plus subtype filter so we get NVIDIA's H.264 MFT vs the
         //    HEVC one based on `cfg.codec`).
         let activate = pick_mft_for_adapter(ctx.adapter_vendor_id, cfg.codec)?;
-        let transform: IMFTransform = unsafe { activate.ActivateObject()? };
+        let transform: IMFTransform = unsafe {
+            activate
+                .ActivateObject()
+                .api("IMFActivate::ActivateObject (encoder MFT)")?
+        };
 
         // 2. Async-unlock BEFORE anything else (gate-1 finding).
         let attrs = unsafe { transform.GetAttributes()? };
@@ -140,13 +147,19 @@ impl MfSession {
         // 3. Bind the D3D11 device manager so MF can take DXGI samples.
         let dev_mgr = create_dev_mgr(ctx)?;
         unsafe {
-            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev_mgr.as_raw() as usize)?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev_mgr.as_raw() as usize)
+                .api("IMFTransform::ProcessMessage(SET_D3D_MANAGER)")?;
         }
 
         // 4. Output type — codec-specific subtype + profile.
         let out_type = unsafe { MFCreateMediaType()? };
         configure_video_output_type(&out_type, &cfg)?;
-        unsafe { transform.SetOutputType(0, &out_type, 0)? };
+        unsafe {
+            transform
+                .SetOutputType(0, &out_type, 0)
+                .api("IMFTransform::SetOutputType")?
+        };
 
         // 5. Input type (NV12) — colour-space attrs on this side so the
         //    encoder writes matching VUI metadata.
@@ -178,9 +191,16 @@ impl MfSession {
                 );
                 let retry = unsafe { MFCreateMediaType()? };
                 configure_nv12_input_type(&retry, &cfg, false)?;
-                unsafe { transform.SetInputType(0, &retry, 0)? };
+                unsafe {
+                    transform
+                        .SetInputType(0, &retry, 0)
+                        .api("IMFTransform::SetInputType (NV12, no nominal range)")?
+                };
             } else {
-                return Err(e.into());
+                return Err(EngineError::Api {
+                    op: "IMFTransform::SetInputType (NV12)",
+                    source: e,
+                });
             }
         }
 
@@ -190,12 +210,14 @@ impl MfSession {
             &codec_api,
             &CODECAPI_AVEncCommonRateControlMode,
             eAVEncCommonRateControlMode_CBR.0 as u32,
-        )?;
+        )
+        .api("ICodecAPI::SetValue(RateControlMode = CBR)")?;
         set_codec_ui4(
             &codec_api,
             &CODECAPI_AVEncCommonMeanBitRate,
             cfg.bitrate_bps,
-        )?;
+        )
+        .api("ICodecAPI::SetValue(MeanBitRate)")?;
         let _ = set_codec_bool(&codec_api, &CODECAPI_AVLowLatencyMode, true);
         // `AVEncCommonRealTime` is independent of `AVLowLatencyMode` — it
         // tells the MFT "this is a real-time stream, prefer latency over
@@ -226,12 +248,25 @@ impl MfSession {
 
         // 7. Begin streaming.
         unsafe {
-            transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                .api("IMFTransform::ProcessMessage(FLUSH)")?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .api("IMFTransform::ProcessMessage(BEGIN_STREAMING)")?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .api("IMFTransform::ProcessMessage(START_OF_STREAM)")?;
         }
 
         let event_gen: IMFMediaEventGenerator = transform.cast()?;
+        let shutdown = transform.cast::<IMFShutdown>().ok().map(SendShutdown);
+        let stall = super::stall::StallWatch::spawn(STALL_LIMIT, move || {
+            if let Some(s) = shutdown {
+                // Makes the blocked GetEvent return (MF_E_SHUTDOWN).
+                let _ = unsafe { s.0.Shutdown() };
+            }
+        });
         Ok(Self {
             cfg,
             transform,
@@ -242,6 +277,7 @@ impl MfSession {
             output_queue: VecDeque::new(),
             pending_input_meta: VecDeque::new(),
             have_need_input_credit: false,
+            stall,
         })
     }
 
@@ -251,7 +287,17 @@ impl MfSession {
     /// to call `ProcessInput`.
     fn wait_for_need_input(&mut self) -> EngineResult<()> {
         loop {
-            let event = unsafe { self.event_gen.GetEvent(MF_EVENT_FLAG_NONE)? };
+            self.stall.enter();
+            let got = unsafe { self.event_gen.GetEvent(MF_EVENT_FLAG_NONE) };
+            self.stall.exit();
+            let event = match got {
+                Ok(e) => e,
+                Err(_) if self.stall.fired() => {
+                    return Err(EngineError::EncoderStalled(STALL_LIMIT))
+                }
+                Err(e) => return Err(e.into()),
+            };
+            check_event_status(&event)?;
             let etype = unsafe { event.GetType()? };
             if etype == METransformNeedInput.0 as u32 {
                 return Ok(());
@@ -275,6 +321,7 @@ impl MfSession {
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
                 Err(e) => return Err(EngineError::Win32(e)),
             };
+            check_event_status(&event)?;
             let etype = unsafe { event.GetType()? };
             if etype == METransformHaveOutput.0 as u32 {
                 if let Some(pkt) = self.collect_output_packet()? {
@@ -505,9 +552,38 @@ impl Drop for MfSession {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            // Async MFTs must be shut down explicitly (MSDN, "Asynchronous
+            // MFTs": the client calls IMFShutdown::Shutdown when done) so
+            // the MFT releases its event queue, worker threads and its
+            // reference to the D3D device manager.
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
         }
     }
 }
+
+/// Longest a single blocking encoder event wait may take before the MFT is
+/// shut down and the session ends with `EncoderStalled`.
+const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// An MFT reports failures as events with a failing status (`MEError`,
+/// or any event whose status is an error); they used to be ignored.
+fn check_event_status(event: &IMFMediaEvent) -> EngineResult<()> {
+    let status = unsafe { event.GetStatus()? };
+    if status.is_err() {
+        let etype = unsafe { event.GetType() }.unwrap_or(0);
+        eprintln!("[mf] encoder reported error event {etype}: {status:?}");
+        return Err(windows::core::Error::from(status).into());
+    }
+    Ok(())
+}
+
+/// `IMFShutdown` handle moved to the watchdog thread. Async MFTs are
+/// free-threaded (they must accept calls from any thread).
+struct SendShutdown(IMFShutdown);
+// SAFETY: see above; only `Shutdown` is called through it.
+unsafe impl Send for SendShutdown {}
 
 // ----------------- helpers (mirror the gate-1 probe) -----------------
 
@@ -579,9 +655,12 @@ fn read_mft_vendor_id(activate: &IMFActivate) -> Option<String> {
 fn create_dev_mgr(ctx: &D3d11Context) -> EngineResult<IMFDXGIDeviceManager> {
     let mut token: u32 = 0;
     let mut mgr: Option<IMFDXGIDeviceManager> = None;
-    unsafe { MFCreateDXGIDeviceManager(&mut token, &mut mgr)? };
+    unsafe { MFCreateDXGIDeviceManager(&mut token, &mut mgr).api("MFCreateDXGIDeviceManager")? };
     let mgr = mgr.ok_or(EngineError::NotInitialized)?;
-    unsafe { mgr.ResetDevice(&ctx.device, token)? };
+    unsafe {
+        mgr.ResetDevice(&ctx.device, token)
+            .api("IMFDXGIDeviceManager::ResetDevice")?
+    };
     Ok(mgr)
 }
 
@@ -843,6 +922,81 @@ mod tests {
         }
         assert!(packets >= 1, "{codec:?}: encoder produced zero packets");
         assert!(got_idr, "{codec:?}: no keyframe seen across 30 inputs");
+    }
+
+    /// The stall watchdog relies on `IMFShutdown::Shutdown`, called from
+    /// another thread, making a blocked `GetEvent` return. Check that on the
+    /// real hardware MFT: drain every pending event, block in `GetEvent`
+    /// (nothing will arrive: no input is submitted), shut down from another
+    /// thread, expect the wait to end promptly with an error.
+    #[test]
+    #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
+    fn shutdown_from_another_thread_unblocks_get_event() {
+        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let cfg = SessionConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_bps: 5_000_000,
+            codec: Codec::Hevc,
+            input_format: PixelFormat::Nv12,
+        };
+        let session = MfSession::new(&ctx, cfg).expect("session");
+        // Consume what is already queued (NeedInput credits etc.).
+        while let Ok(_e) = unsafe { session.event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {}
+        let shutdown = SendShutdown(
+            session
+                .transform
+                .cast::<IMFShutdown>()
+                .expect("IMFShutdown"),
+        );
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let s = shutdown;
+            let _ = unsafe { s.0.Shutdown() };
+        });
+        let start = std::time::Instant::now();
+        let r = unsafe { session.event_gen.GetEvent(MF_EVENT_FLAG_NONE) };
+        let waited = start.elapsed();
+        t.join().unwrap();
+        assert!(r.is_err(), "GetEvent returned an event instead of failing");
+        assert!(
+            waited >= std::time::Duration::from_millis(250)
+                && waited < std::time::Duration::from_secs(3),
+            "GetEvent returned after {waited:?}"
+        );
+    }
+
+    /// Sessions must release their hardware encoder when dropped. Consumer
+    /// NVIDIA GPUs allow only a handful of concurrent NVENC sessions, so a
+    /// leak shows up as `make_session` / the first `submit_frame` failing
+    /// after a few iterations (one Penflow session = one encoder session;
+    /// a leak breaks long-running users after enough reconnects).
+    #[test]
+    #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
+    fn dropped_sessions_release_the_encoder() {
+        let backend = MfBackend::new().expect("MfBackend");
+        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let cfg = SessionConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_bps: 5_000_000,
+            codec: Codec::Hevc,
+            input_format: PixelFormat::Nv12,
+        };
+        let conv = ColorConverter::new(&ctx, cfg.width, cfg.height, cfg.fps).expect("conv");
+        let bgra = create_bgra_keepalive_texture(&ctx.device, cfg.width, cfg.height).expect("bgra");
+        for i in 0..40 {
+            let mut session = backend
+                .make_session(&ctx, cfg)
+                .unwrap_or_else(|e| panic!("session #{i}: make_session failed: {e:?}"));
+            conv.convert(&bgra).expect("convert");
+            session
+                .submit_frame(conv.output_texture(), 0, true)
+                .unwrap_or_else(|e| panic!("session #{i}: submit failed: {e:?}"));
+            drop(session);
+        }
     }
 
     /// End-to-end smoke: build an MfBackend session and submit a few black

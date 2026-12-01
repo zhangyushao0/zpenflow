@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::GetCurrentProcess;
 
-use crate::error::{EngineError, EngineResult};
+use crate::error::{ApiContext, EngineError, EngineResult};
 
 /// Create a fresh `IDXGIFactory6`. The `6` interface gives us
 /// `EnumAdapterByGpuPreference` for the high-performance pick.
@@ -89,7 +89,8 @@ impl D3d11Context {
                 Some(&mut device),
                 Some(&mut feature_level),
                 Some(&mut immediate_context),
-            )?;
+            )
+            .api("D3D11CreateDevice (BGRA + VIDEO_SUPPORT)")?;
         }
         let device = device.ok_or(EngineError::NotInitialized)?;
         let immediate_context = immediate_context.ok_or(EngineError::NotInitialized)?;

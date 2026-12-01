@@ -148,6 +148,13 @@ impl Engine {
             .unwrap_or(0)
     }
 
+    /// Why the capture/encode thread stopped by itself (e.g. desktop
+    /// duplication lost for good, encoder error). `None` while healthy.
+    /// Once set, the packet queue is closed.
+    pub fn failure(&self) -> Option<String> {
+        self.pipeline.as_ref().and_then(|p| p.failure())
+    }
+
     /// The monitor that was selected for capture.
     pub fn monitor(&self) -> &MonitorInfo {
         &self.monitor

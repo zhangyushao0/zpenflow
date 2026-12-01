@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 use crate::d3d11::D3d11Context;
-use crate::error::{EngineError, EngineResult};
+use crate::error::{ApiContext, EngineError, EngineResult};
 
 // SAFETY: video processor + view + textures live on the same single-threaded
 // pipeline owner; D3D11 device has SetMultithreadProtected(true) for the
@@ -86,10 +86,18 @@ impl ColorConverter {
             OutputHeight: height,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
-        let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc)? };
+        let enumerator = unsafe {
+            video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .api("ID3D11VideoDevice::CreateVideoProcessorEnumerator")?
+        };
         // Rate-conversion index 0 is always the simplest "no rate change"
         // path; we don't do framerate conversion.
-        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0)? };
+        let processor = unsafe {
+            video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .api("ID3D11VideoDevice::CreateVideoProcessor")?
+        };
 
         // Tell the processor what colour space it's converting between.
         // Stream input: RGB full range, BT.709 (DXGI scan-out is sRGB primaries

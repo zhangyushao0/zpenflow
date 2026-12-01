@@ -9,6 +9,7 @@
 #[cfg(windows)]
 pub mod mf;
 pub mod sps_patcher;
+pub mod stall;
 
 use crate::error::EngineResult;
 

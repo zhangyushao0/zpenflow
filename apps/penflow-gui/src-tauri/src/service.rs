@@ -351,6 +351,8 @@ fn bundled_or_path_adb() -> String {
 /// the thing that hangs a service-startup error path).
 fn log_diagnostic(msg: &str) {
     use std::io::Write;
+    // Also into the main log (stderr is redirected there in release).
+    eprintln!("[gui] {msg}");
     let Some(base) = std::env::var_os("APPDATA").map(std::path::PathBuf::from) else {
         return;
     };

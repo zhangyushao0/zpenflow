@@ -252,6 +252,23 @@ fn main() -> std::process::ExitCode {
         return penflow_server::vdd::helper_main(&argv[1..]);
     }
 
+    // Release builds have no console: send every eprintln! diagnostic
+    // (engine, session, transport) to %APPDATA%\Penflow\logs\penflow.log,
+    // keeping the previous 5 runs. Debug builds keep the console.
+    #[cfg(not(debug_assertions))]
+    if let Some(dir) = penflow_server::logfile::default_dir() {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let header = format!(
+            "Penflow {} (pid {}, started at unix {started})",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        );
+        let _ = penflow_server::logfile::redirect_stderr(&dir, 5, &header);
+    }
+
     let initial_settings = settings::load();
 
     // Sync the autostart registry entry with the saved setting on every

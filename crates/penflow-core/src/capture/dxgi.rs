@@ -27,7 +27,7 @@ use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_D
 
 use super::cursor_shape::{decode_shape, CursorShape};
 use crate::d3d11::D3d11Context;
-use crate::error::{EngineError, EngineResult};
+use crate::error::{ApiContext, EngineError, EngineResult};
 use crate::monitors::MonitorInfo;
 
 // SAFETY: All COM objects inside live on a single thread (the pipeline
@@ -303,13 +303,21 @@ fn create_duplication(
             Ok(d) => return Ok(d),
             Err(e) => {
                 // Some adapters (older Intel, virtual displays) reject Output5;
-                // fall through to the simpler API.
-                let _ = e;
+                // fall through to the simpler API. Keep the reason: if the
+                // fallback fails too, this is usually the more telling one.
+                eprintln!(
+                    "[dxgi] DuplicateOutput1 failed: {} (HRESULT 0x{:08X}); trying DuplicateOutput",
+                    e.message(),
+                    e.code().0
+                );
             }
         }
     }
-    let o1: IDXGIOutput1 = output.cast()?;
-    Ok(unsafe { o1.DuplicateOutput(&ctx.device)? })
+    let o1: IDXGIOutput1 = output.cast().api("IDXGIOutput -> IDXGIOutput1")?;
+    Ok(unsafe {
+        o1.DuplicateOutput(&ctx.device)
+            .api("IDXGIOutput1::DuplicateOutput (desktop duplication)")?
+    })
 }
 
 fn clamp_timeout_ms(d: Duration) -> u32 {

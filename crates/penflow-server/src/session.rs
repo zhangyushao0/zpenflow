@@ -86,6 +86,21 @@ pub enum SessionError {
     /// VDD lifecycle (enable / disable / wait-for-DXGI) failed.
     #[error("VDD lifecycle: {0}")]
     Vdd(#[from] VddError),
+
+    /// Starting capture + encode failed. `detail` is the configuration
+    /// that was attempted, so a bug report shows what failed and with what.
+    #[error("could not start video [{detail}]: {source}")]
+    EngineStart {
+        /// Resolution, rate, codec, monitor and adapter attempted.
+        detail: String,
+        /// The engine error (names the failing API where known).
+        #[source]
+        source: penflow_core::EngineError,
+    },
+
+    /// The capture/encode thread stopped mid-session; the video is gone.
+    #[error("video capture/encode stopped: {0}")]
+    EngineStopped(String),
 }
 
 /// What [`Session::run`] sends to its caller through the event channel.
@@ -538,12 +553,32 @@ impl Session {
         //    multi-second e2e (the gap between session_start and pipeline
         //    init is the VDD enable + settle + engine bring-up time, ~2 s
         //    on a cold start).
+        let engine_detail = format!(
+            "{}x{}@{} {:?} {} Mbps on {} \"{}\" (adapter \"{}\", vendor 0x{:04X})",
+            capture_monitor.width,
+            capture_monitor.height,
+            self.cfg.fps,
+            self.cfg.codec,
+            self.cfg.bitrate_bps / 1_000_000,
+            capture_monitor.device_name,
+            if capture_monitor.looks_virtual {
+                "virtual"
+            } else {
+                "monitor"
+            },
+            capture_monitor.adapter_name,
+            capture_monitor.adapter_vendor_id,
+        );
         let engine = Engine::builder(capture_monitor)
             .codec(self.cfg.codec)
             .bitrate_bps(self.cfg.bitrate_bps)
             .fps(self.cfg.fps)
             .pts_epoch(session_start)
-            .start()?;
+            .start()
+            .map_err(|source| SessionError::EngineStart {
+                detail: engine_detail,
+                source,
+            })?;
 
         // 5. Build the unified pen+touch injector and the input→output
         //    coordinate transform. InputInjector::new sets
@@ -657,7 +692,7 @@ impl Session {
         // across tasks.
         let (idr_tx, mut idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
-        let frame_pump = tokio::spawn(frame_pump(
+        let mut frame_pump = tokio::spawn(frame_pump(
             queue.clone(),
             writer.clone(),
             stats.clone(),
@@ -727,8 +762,22 @@ impl Session {
             }),
             None => Box::pin(std::future::pending()),
         };
+        let mut pump_done = false;
         let read_result: Result<(), SessionError> = loop {
             tokio::select! {
+                // The video pump only ends early if the client went away
+                // (the read loop notices that too) or the engine died: then
+                // end the session with the engine's reason instead of
+                // keeping a frozen stream alive.
+                _ = &mut frame_pump, if !pump_done => {
+                    pump_done = true;
+                    if let Some(why) = engine.failure() {
+                        eprintln!("[session] engine stopped: {why}");
+                        dispatch.abort();
+                        let _ = (&mut dispatch).await;
+                        break Err(SessionError::EngineStopped(why));
+                    }
+                }
                 r = &mut dispatch => match r {
                     Ok(inner) => break inner,
                     Err(join_err) => {
@@ -759,8 +808,20 @@ impl Session {
         // buttons and lifts the pen while the target monitor still exists.
         drop(injector);
         stop.notify_waiters();
-        let _ = tokio::time::timeout(Duration::from_millis(500), frame_pump).await;
-        let _ = tokio::time::timeout(Duration::from_millis(500), telemetry_pump).await;
+        if !pump_done
+            && tokio::time::timeout(Duration::from_millis(500), &mut frame_pump)
+                .await
+                .is_err()
+        {
+            frame_pump.abort();
+        }
+        let mut telemetry_pump = telemetry_pump;
+        if tokio::time::timeout(Duration::from_millis(500), &mut telemetry_pump)
+            .await
+            .is_err()
+        {
+            telemetry_pump.abort();
+        }
 
         // 9. Send PC_GOODBYE so the Android side logs a clean shutdown.
         {
@@ -1028,6 +1089,10 @@ async fn frame_pump(
             r = pop => {
                 let pkt = match r {
                     Ok(Some(p)) => p,
+                    // Closed = the producer is gone for good (engine
+                    // stopped or failed); an open, empty queue just means
+                    // no new frame within the timeout.
+                    Ok(None) if queue.stats().closed => return,
                     Ok(None) => continue,
                     Err(_) => return,
                 };
@@ -1337,5 +1402,36 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed packet queue (engine stopped or died) must end the video
+    /// pump promptly; it used to spin on empty pops forever, so a dead
+    /// capture thread looked like a frozen but "connected" session.
+    #[tokio::test]
+    async fn frame_pump_exits_when_queue_closes() {
+        let queue = penflow_core::packet_queue::PacketQueue::<EncodedPacket>::new(4);
+        let writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>> =
+            Arc::new(Mutex::new(Box::new(tokio::io::sink())));
+        let (idr_tx, _idr_rx) = tokio::sync::mpsc::unbounded_channel();
+        let pump = tokio::spawn(frame_pump(
+            queue.clone(),
+            writer,
+            Arc::new(Stats::default()),
+            Arc::new(tokio::sync::Notify::new()),
+            idr_tx,
+            None,
+            Duration::from_millis(250),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        queue.close();
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .expect("frame_pump kept running after the queue closed")
+            .unwrap();
     }
 }

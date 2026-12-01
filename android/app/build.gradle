@@ -19,6 +19,15 @@ android {
         release {
             minifyEnabled false
         }
+        // Local test builds: installs next to the user's app (different
+        // application id) instead of replacing it. Not `debug`, because the
+        // release workflow currently ships the debug APK.
+        dev {
+            initWith debug
+            applicationIdSuffix '.dev'
+            versionNameSuffix '-dev'
+            matchingFallbacks = ['debug']
+        }
     }
 
     compileOptions {
