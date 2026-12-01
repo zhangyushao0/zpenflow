@@ -29,6 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 
+use crate::retry::RetryPolicy;
 use crate::settings::{
     self, write_installed_vdd_settings, MouseButton as SettingsMouseButton, PenBindings,
     SharedSettings,
@@ -150,6 +151,7 @@ impl Service {
 
     async fn run_accept_loop(self: Arc<Self>, mut cancel: tokio::sync::oneshot::Receiver<()>) {
         eprintln!("[service] accept loop started");
+        let mut retry = RetryPolicy::default();
         loop {
             if cancel.try_recv().is_ok() {
                 eprintln!("[service] cancel received, exiting");
@@ -230,6 +232,10 @@ impl Service {
             // doesn't propagate FIN — without it Android stays stuck on
             // a dead socket after stop().
             let (session_finish_tx, session_finish_rx) = tokio::sync::oneshot::channel::<()>();
+            let run_started = std::time::Instant::now();
+            // Set when the session ends with an error; reported after the
+            // retry pause is known.
+            let mut failure: Option<String> = None;
             // Scope so dropping `session_run` cancels any in-flight
             // accept() — otherwise transport.shutdown() below would
             // deadlock waiting for the listener mutex.
@@ -254,7 +260,7 @@ impl Service {
                                 let msg = format!("session: {e}");
                                 eprintln!("[service] {msg}");
                                 log_diagnostic(&msg);
-                                self.emit(ServiceState::Error { message: msg }).await;
+                                failure = Some(msg);
                             }
                         }
                         false
@@ -293,10 +299,25 @@ impl Service {
             event_pump.abort();
             let _ = tokio::time::timeout(Duration::from_secs(2), transport.shutdown()).await;
 
-            // Brief cool-off to avoid a tight retry loop when adb is in a
-            // weird state.
+            // Pause before accepting again; repeated failures back off
+            // (see retry.rs). The error stays on screen for the whole
+            // pause instead of being replaced by "Preparing".
+            let pause = retry.after_session(failure.is_some(), run_started.elapsed());
+            if let Some(msg) = failure {
+                let n = retry.consecutive_failures();
+                let message = if n > 1 {
+                    format!(
+                        "{msg} (failed {n} times in a row; retrying in {} s)",
+                        pause.as_secs()
+                    )
+                } else {
+                    format!("{msg} (retrying in {} s)", pause.as_secs())
+                };
+                eprintln!("[service] {message}");
+                self.emit(ServiceState::Error { message }).await;
+            }
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {},
+                _ = tokio::time::sleep(pause) => {},
                 _ = &mut cancel => return,
             }
         }

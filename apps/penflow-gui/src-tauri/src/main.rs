@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod os;
+mod retry;
 mod service;
 mod settings;
 mod single_instance;
