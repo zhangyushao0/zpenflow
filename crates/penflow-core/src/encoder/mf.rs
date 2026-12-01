@@ -152,7 +152,23 @@ impl MfSession {
                 .api("IMFTransform::ProcessMessage(SET_D3D_MANAGER)")?;
         }
 
-        // 4. Output type — codec-specific subtype + profile.
+        // 4. Codec API, first pass (best effort). Microsoft's encoder docs
+        //    want rate control and the latency/GOP properties set *before*
+        //    the output type: Intel Quick Sync configures its pipeline from
+        //    what it has when SetOutputType arrives, so later changes come
+        //    too late (deep buffering, #40). NVIDIA accepts them either way.
+        //    An MFT that refuses them this early gets them again in step 7,
+        //    after the media types (where they were always set), so nothing
+        //    regresses.
+        let codec_api: ICodecAPI = transform.cast()?;
+        let early = apply_codec_settings(&codec_api, &cfg);
+        if let Err(e) = &early {
+            eprintln!(
+                "[mf] codec settings before SetOutputType not accepted ({e}); setting them after"
+            );
+        }
+
+        // 5. Output type — codec-specific subtype + profile.
         let out_type = unsafe { MFCreateMediaType()? };
         configure_video_output_type(&out_type, &cfg)?;
         unsafe {
@@ -161,7 +177,7 @@ impl MfSession {
                 .api("IMFTransform::SetOutputType")?
         };
 
-        // 5. Input type (NV12) — colour-space attrs on this side so the
+        // 6. Input type (NV12) — colour-space attrs on this side so the
         //    encoder writes matching VUI metadata.
         //
         //    Intel's Quick Sync MFT rejects `MF_MT_VIDEO_NOMINAL_RANGE` on
@@ -204,49 +220,11 @@ impl MfSession {
             }
         }
 
-        // 6. Codec API: rate control + bitrate + low-latency mode.
-        let codec_api: ICodecAPI = transform.cast()?;
-        set_codec_ui4(
-            &codec_api,
-            &CODECAPI_AVEncCommonRateControlMode,
-            eAVEncCommonRateControlMode_CBR.0 as u32,
-        )
-        .api("ICodecAPI::SetValue(RateControlMode = CBR)")?;
-        set_codec_ui4(
-            &codec_api,
-            &CODECAPI_AVEncCommonMeanBitRate,
-            cfg.bitrate_bps,
-        )
-        .api("ICodecAPI::SetValue(MeanBitRate)")?;
-        let _ = set_codec_bool(&codec_api, &CODECAPI_AVLowLatencyMode, true);
-        // `AVEncCommonRealTime` is independent of `AVLowLatencyMode` — it
-        // tells the MFT "this is a real-time stream, prefer latency over
-        // quality on every internal trade-off". On NVIDIA's HEVC MFT (and
-        // confirmed by multiple NVIDIA dev-forum reports) it shaves 1-3 ms
-        // off the encode tail by disabling rate-control look-ahead and any
-        // remaining buffer-headroom scheduling. Best-effort: failure on
-        // backends that don't expose the property is fine.
-        let _ = set_codec_bool(&codec_api, &CODECAPI_AVEncCommonRealTime, true);
-        let _ = set_codec_ui4(&codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-        // **Constrain the SPS DPB requirement to 1**. NVIDIA's MFT
-        // defaults to `max_num_ref_frames = 4` (H.264) /
-        // `sps_max_dec_pic_buffering_minus1 = 3` (HEVC) in the bitstream
-        // it emits, EVEN under MF_LOW_LATENCY=1. Adreno's
-        // `c2.qti.{avc,hevc}.decoder.low_latency` components honour the
-        // SPS: they parse `max_num_ref_frames` / `max_dec_pic_buffering`
-        // and bump their internal output_delay to match (24 frames /
-        // ~400 ms at 60 fps), nuking the whole point of selecting the
-        // .low_latency variant. Forcing `MaxNumRefFrame = 1` makes
-        // NVENC write a 1-deep DPB, which the decoder reflects with
-        // output_delay = 1.
-        let _ = set_codec_ui4(&codec_api, &CODECAPI_AVEncVideoMaxNumRefFrame, 1);
-        // Long GOP — we drive IDR on demand (gate-1 PASS). If a backend
-        // ignores ForceKeyFrame, the design §6.4.1 fallback is to set this to
-        // a small value (fps × 2) for periodic IDR; that lives outside the
-        // session for now since the dev rig confirmed on-demand works.
-        let _ = set_codec_ui4(&codec_api, &CODECAPI_AVEncMPVGOPSize, 600);
+        // 7. Codec API, second pass: the same settings once the media types
+        //    are in place. Rate control and bitrate are required here.
+        apply_codec_settings(&codec_api, &cfg)?;
 
-        // 7. Begin streaming.
+        // 8. Begin streaming.
         unsafe {
             transform
                 .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
@@ -258,7 +236,6 @@ impl MfSession {
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .api("IMFTransform::ProcessMessage(START_OF_STREAM)")?;
         }
-
         let event_gen: IMFMediaEventGenerator = transform.cast()?;
         let shutdown = transform.cast::<IMFShutdown>().ok().map(SendShutdown);
         let stall = super::stall::StallWatch::spawn(STALL_LIMIT, move || {
@@ -698,6 +675,23 @@ fn configure_video_output_type(t: &IMFMediaType, cfg: &SessionConfig) -> EngineR
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_2u32(1, 1))?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+        // H.264: state the level the stream needs. Without it NVIDIA's MFT
+        // assumes a level that tops out at 5.1 and rejects SetOutputType
+        // (E_INVALIDARG) for anything heavier: 2880×1800 at 60 fps needs
+        // 5.2, at 120 fps 6.0; 2560×1600 at 120 fps needs 5.2. With the
+        // level set, it accepts all of them (eAVEncH264VLevel values are
+        // level × 10, the same as level_idc).
+        //
+        // HEVC is left to the encoder: NVIDIA declares 5.0 even where the
+        // stream needs 5.2, and tablets decode it today; declaring the true
+        // level could make a stricter decoder refuse the stream.
+        if matches!(cfg.codec, Codec::H264) {
+            if let Some(level) =
+                super::level::required_level(cfg.codec, cfg.width, cfg.height, cfg.fps)
+            {
+                t.SetUINT32(&MF_MT_MPEG2_LEVEL, level as u32)?;
+            }
+        }
     }
     Ok(())
 }
@@ -726,6 +720,49 @@ fn configure_nv12_input_type(
         let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
     }
+    Ok(())
+}
+
+/// Rate control, bitrate, and the latency / reference-frame / GOP
+/// properties. Called before SetOutputType (best effort) and after the
+/// media types are set (rate control and bitrate required). Setting a
+/// property twice to the same value is harmless.
+fn apply_codec_settings(codec_api: &ICodecAPI, cfg: &SessionConfig) -> EngineResult<()> {
+    set_codec_ui4(
+        codec_api,
+        &CODECAPI_AVEncCommonRateControlMode,
+        eAVEncCommonRateControlMode_CBR.0 as u32,
+    )
+    .api("ICodecAPI::SetValue(RateControlMode = CBR)")?;
+    set_codec_ui4(codec_api, &CODECAPI_AVEncCommonMeanBitRate, cfg.bitrate_bps)
+        .api("ICodecAPI::SetValue(MeanBitRate)")?;
+    let _ = set_codec_bool(codec_api, &CODECAPI_AVLowLatencyMode, true);
+    // `AVEncCommonRealTime` is independent of `AVLowLatencyMode` — it
+    // tells the MFT "this is a real-time stream, prefer latency over
+    // quality on every internal trade-off". On NVIDIA's HEVC MFT (and
+    // confirmed by multiple NVIDIA dev-forum reports) it shaves 1-3 ms
+    // off the encode tail by disabling rate-control look-ahead and any
+    // remaining buffer-headroom scheduling. Best-effort: failure on
+    // backends that don't expose the property is fine.
+    let _ = set_codec_bool(codec_api, &CODECAPI_AVEncCommonRealTime, true);
+    let _ = set_codec_ui4(codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    // **Constrain the SPS DPB requirement to 1**. NVIDIA's MFT
+    // defaults to `max_num_ref_frames = 4` (H.264) /
+    // `sps_max_dec_pic_buffering_minus1 = 3` (HEVC) in the bitstream
+    // it emits, EVEN under MF_LOW_LATENCY=1. Adreno's
+    // `c2.qti.{avc,hevc}.decoder.low_latency` components honour the
+    // SPS: they parse `max_num_ref_frames` / `max_dec_pic_buffering`
+    // and bump their internal output_delay to match (24 frames /
+    // ~400 ms at 60 fps), nuking the whole point of selecting the
+    // .low_latency variant. Forcing `MaxNumRefFrame = 1` makes
+    // NVENC write a 1-deep DPB, which the decoder reflects with
+    // output_delay = 1.
+    let _ = set_codec_ui4(codec_api, &CODECAPI_AVEncVideoMaxNumRefFrame, 1);
+    // Long GOP — we drive IDR on demand (gate-1 PASS). If a backend
+    // ignores ForceKeyFrame, the design §6.4.1 fallback is to set this to
+    // a small value (fps × 2) for periodic IDR; that lives outside the
+    // session for now since the dev rig confirmed on-demand works.
+    let _ = set_codec_ui4(codec_api, &CODECAPI_AVEncMPVGOPSize, 600);
     Ok(())
 }
 
@@ -1006,6 +1043,142 @@ mod tests {
     #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
     fn session_emits_keyframe() {
         run_codec_smoke(Codec::Hevc);
+    }
+
+    /// The level each encoder declares for the modes tablets actually run,
+    /// against what the stream needs (see `encoder::level`). Prints a table.
+    /// Fails if a session can't be created, or if H.264 declares less than
+    /// it needs (we set the H.264 level ourselves). HEVC's level is the
+    /// encoder's choice: NVIDIA declares 5.0 where 5.2 is needed, which is
+    /// printed but not failed (see `configure_video_output_type`).
+    #[test]
+    #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
+    fn declared_level_covers_tablet_modes() {
+        use super::super::level::{declared_level, level_name, required_level};
+        let backend = MfBackend::new().expect("MfBackend");
+        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let modes = [
+            (2880, 1800, 120),
+            (2880, 1800, 60),
+            (2560, 1600, 120),
+            (1920, 1200, 60),
+        ];
+        let mut short = Vec::new();
+        for codec in [Codec::Hevc, Codec::H264] {
+            for (width, height, fps) in modes {
+                let cfg = SessionConfig {
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps: 80_000_000,
+                    codec,
+                    input_format: PixelFormat::Nv12,
+                };
+                let mut session = match backend.make_session(&ctx, cfg) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("{codec:?} {width}x{height}@{fps}: make_session failed: {e}");
+                        short.push(format!("{codec:?} {width}x{height}@{fps}: no session"));
+                        continue;
+                    }
+                };
+                let conv = ColorConverter::new(&ctx, width, height, fps).expect("conv");
+                let bgra = create_bgra_keepalive_texture(&ctx.device, width, height).expect("bgra");
+                let mut stream = Vec::new();
+                for i in 0..10 {
+                    conv.convert(&bgra).expect("convert");
+                    session
+                        .submit_frame(conv.output_texture(), i * 8_333_333, i == 0)
+                        .expect("submit");
+                    while let Some(p) = session.try_packet().expect("try_packet") {
+                        stream.extend_from_slice(&p.bytes);
+                    }
+                }
+                let need = required_level(codec, width, height, fps);
+                let got = declared_level(codec, &stream);
+                let show = |l: Option<u8>| l.map_or("?".to_string(), |l| level_name(codec, l));
+                eprintln!(
+                    "{codec:?} {width}x{height}@{fps}: declared {} needs {}",
+                    show(got),
+                    show(need)
+                );
+                if let (Some(got), Some(need), Codec::H264) = (got, need, codec) {
+                    if got < need {
+                        short.push(format!(
+                            "{codec:?} {width}x{height}@{fps}: declared {} < needed {}",
+                            show(Some(got)),
+                            show(Some(need))
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(short.is_empty(), "{short:#?}");
+    }
+
+    /// Diagnostic: which H.264 profile / level combinations the hardware
+    /// MFT accepts for high-rate tablet modes.
+    #[test]
+    #[ignore = "diagnostic probe; not a regression test"]
+    fn probe_h264_output_types() {
+        ensure_mf_started().expect("MFStartup");
+        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let profiles = [
+            (
+                "ConstrainedBase",
+                eAVEncH264VProfile_ConstrainedBase.0 as u32,
+            ),
+            ("Base", eAVEncH264VProfile_Base.0 as u32),
+            ("Main", eAVEncH264VProfile_Main.0 as u32),
+            ("High", eAVEncH264VProfile_High.0 as u32),
+        ];
+        for (w, h, fps) in [
+            (2880u32, 1800u32, 120u32),
+            (2880, 1800, 60),
+            (2560, 1600, 120),
+        ] {
+            for (pname, profile) in profiles {
+                for level in [None, Some(51u32), Some(52), Some(60), Some(62)] {
+                    let activate =
+                        pick_mft_for_adapter(ctx.adapter_vendor_id, Codec::H264).unwrap();
+                    let transform: IMFTransform = unsafe { activate.ActivateObject().unwrap() };
+                    let attrs = unsafe { transform.GetAttributes().unwrap() };
+                    let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+                    let dev_mgr = create_dev_mgr(&ctx).unwrap();
+                    unsafe {
+                        transform
+                            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev_mgr.as_raw() as usize)
+                            .unwrap()
+                    };
+                    let cfg = SessionConfig {
+                        width: w,
+                        height: h,
+                        fps,
+                        bitrate_bps: 80_000_000,
+                        codec: Codec::H264,
+                        input_format: PixelFormat::Nv12,
+                    };
+                    let t = unsafe { MFCreateMediaType().unwrap() };
+                    configure_video_output_type(&t, &cfg).unwrap();
+                    unsafe { t.SetUINT32(&MF_MT_MPEG2_PROFILE, profile).unwrap() };
+                    if let Some(l) = level {
+                        unsafe { t.SetUINT32(&MF_MT_MPEG2_LEVEL, l).unwrap() };
+                    }
+                    let r = unsafe { transform.SetOutputType(0, &t, 0) };
+                    eprintln!(
+                        "H264 {w}x{h}@{fps} {pname:<15} level {:<4} -> {}",
+                        level.map_or("auto".into(), |l| l.to_string()),
+                        match r {
+                            Ok(()) => "OK".to_string(),
+                            Err(e) => format!("0x{:08X}", e.code().0),
+                        }
+                    );
+                    if let Ok(s) = transform.cast::<IMFShutdown>() {
+                        let _ = unsafe { s.Shutdown() };
+                    }
+                }
+            }
+        }
     }
 
     /// Same as `session_emits_keyframe` but for H.264 — verifies the new
