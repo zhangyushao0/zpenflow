@@ -119,6 +119,7 @@ class MainActivity : Activity() {
                         if (cfg.screenOff) android.view.View.GONE
                         else android.view.View.VISIBLE
                     applyScreenBrightness(cfg.screenOff)
+                    applyKeepScreenOn(cfg.screenOff)
                 }
             },
         )
@@ -155,6 +156,13 @@ class MainActivity : Activity() {
     }
 
     private fun renderState(st: PenflowClient.State) {
+        if (st !is PenflowClient.State.Connected) {
+            // Session over: hand the display back to the system timeout,
+            // and undo the screen-off dimming so the status is readable
+            // (it used to stay black until the next session).
+            applyKeepScreenOn(false)
+            if (screenOff) applyScreenBrightness(false)
+        }
         statusView.text = when (st) {
             PenflowClient.State.Disconnected -> "disconnected"
             PenflowClient.State.Connecting -> "connecting…"
@@ -173,6 +181,24 @@ class MainActivity : Activity() {
             // stretch / custom rect) so power users can pick.
             applyContainLayout(st.width, st.height)
         }
+    }
+
+    /**
+     * Keep the display on during an input-only (screen_off) session.
+     *
+     * Android stops the activity when the display times out, and onStop
+     * ends the session. In input-only mode the panel is already dimmed to
+     * the minimum, so a pause in drawing longer than the timeout used to
+     * drop the connection until the user pressed the power button. Mirror
+     * and extend sessions keep following the system timeout, as decided in
+     * 93ea1d2.
+     */
+    private fun applyKeepScreenOn(on: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        val isOn = (window.attributes.flags and flag) != 0
+        if (on == isOn) return
+        if (on) window.addFlags(flag) else window.clearFlags(flag)
+        Log.i(TAG, "keep screen on = $on")
     }
 
     /** Per-window brightness override; no WRITE_SETTINGS needed. */
