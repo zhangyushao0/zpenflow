@@ -113,23 +113,28 @@ impl AffineTransform {
     }
 
     /// Map normalized pen coords `[0,1]²` to VMulti's logical units
-    /// `[0, 32767]²`, scaled across `(target_w_px, target_h_px)`.
+    /// `[0, 32767]²`.
     ///
-    /// VMulti's HID descriptor declares `logical_min/max = 0..32767` per
-    /// axis. The receiver-side mapping from those logical units onto
-    /// screen pixels happens inside the Windows kernel, using the
-    /// digitizer's physical-axis declaration plus the monitor it's
-    /// associated with. For a digitizer that spans the full virtual
-    /// screen, callers pass `vscreen_w / vscreen_h` here. For a
-    /// digitizer that should land only on a specific monitor (e.g. the
-    /// VDD), callers can pass that monitor's pixel size and additionally
-    /// shift the output via the affine's translation.
-    pub fn map_to_vmulti(&self, x: f32, y: f32, target_w_px: u32, target_h_px: u32) -> (u16, u16) {
+    /// Windows spreads VMulti's logical range over the whole virtual
+    /// screen, `vscreen = (left, top, width, height)` from
+    /// `SM_{X,Y,CX,CY}VIRTUALSCREEN`. The affine maps into desktop
+    /// coordinates, whose origin is the *primary* monitor's top-left;
+    /// the virtual screen starts further left/up whenever a monitor sits
+    /// left of or above the primary. So the point is rebased onto the
+    /// virtual screen's origin before scaling. Without that, the pen
+    /// landed on the wrong monitor in such layouts (#45, and a user
+    /// report of duplicate mode putting the pen on the left monitor).
+    pub fn map_to_vmulti(&self, x: f32, y: f32, vscreen: (i32, i32, u32, u32)) -> (u16, u16) {
         let (fx, fy) = self.map(x, y);
-        let tw = target_w_px.max(1) as f32;
-        let th = target_h_px.max(1) as f32;
-        let ux = ((fx / tw) * 32767.0).clamp(0.0, 32767.0).round() as u16;
-        let uy = ((fy / th) * 32767.0).clamp(0.0, 32767.0).round() as u16;
+        let (left, top, w, h) = vscreen;
+        let tw = w.max(1) as f32;
+        let th = h.max(1) as f32;
+        let ux = (((fx - left as f32) / tw) * 32767.0)
+            .clamp(0.0, 32767.0)
+            .round() as u16;
+        let uy = (((fy - top as f32) / th) * 32767.0)
+            .clamp(0.0, 32767.0)
+            .round() as u16;
         (ux, uy)
     }
 }
@@ -163,9 +168,12 @@ mod tests {
         // VDD at origin, 3840x2160; tablet norm [0,1] → VDD pixel [0..3840, 0..2160]
         // → VMulti logical [0..32767].
         let t = AffineTransform::from_normalized_to_rect(0, 0, 3840, 2160, 0);
-        assert_eq!(t.map_to_vmulti(0.0, 0.0, 3840, 2160), (0, 0));
-        assert_eq!(t.map_to_vmulti(1.0, 1.0, 3840, 2160), (32767, 32767));
-        let (mx, my) = t.map_to_vmulti(0.5, 0.5, 3840, 2160);
+        assert_eq!(t.map_to_vmulti(0.0, 0.0, (0, 0, 3840, 2160)), (0, 0));
+        assert_eq!(
+            t.map_to_vmulti(1.0, 1.0, (0, 0, 3840, 2160)),
+            (32767, 32767)
+        );
+        let (mx, my) = t.map_to_vmulti(0.5, 0.5, (0, 0, 3840, 2160));
         assert!(mx.abs_diff(16383) <= 1 && my.abs_diff(16383) <= 1);
     }
 
@@ -175,14 +183,59 @@ mod tests {
         // covers the right half. Tablet (0,0) → VDD top-left → virtual
         // pixel (1920, 0) → VMulti logical (16383, 0).
         let t = AffineTransform::from_normalized_to_rect(1920, 0, 1920, 1080, 0);
-        let (mx, my) = t.map_to_vmulti(0.0, 0.0, 3840, 1080);
+        let (mx, my) = t.map_to_vmulti(0.0, 0.0, (0, 0, 3840, 1080));
         assert!(mx.abs_diff(16383) <= 1, "got {mx}");
         assert_eq!(my, 0);
         // Tablet (1,1) → VDD bottom-right pixel (3840, 1080) → VMulti
         // logical (32767, 32767).
-        let (mx, my) = t.map_to_vmulti(1.0, 1.0, 3840, 1080);
+        let (mx, my) = t.map_to_vmulti(1.0, 1.0, (0, 0, 3840, 1080));
         assert_eq!(mx, 32767);
         assert_eq!(my, 32767);
+    }
+
+    /// Layout from #45: a 3840-wide monitor at x = -3840 (left of the
+    /// primary), primary 2560x1600 at 0, VDD 2880x1800 at x = 2560. The
+    /// virtual screen starts at -3840 and is 9280 wide. Streaming the VDD,
+    /// the tablet must span VMulti 22598..32767, not 9039..19208 (which
+    /// put the pen on the wrong monitor).
+    #[test]
+    fn vmulti_coords_are_relative_to_the_virtual_screen_origin() {
+        let vscreen = (-3840, 0, 9280, 2160);
+        let t = AffineTransform::from_normalized_to_rect(2560, 0, 2880, 1800, 0);
+        let (x0, _) = t.map_to_vmulti(0.0, 0.0, vscreen);
+        let (x1, _) = t.map_to_vmulti(1.0, 1.0, vscreen);
+        assert!(x0.abs_diff(22598) <= 1, "left edge at {x0}");
+        assert_eq!(x1, 32767);
+    }
+
+    /// A user report: duplicate mode streams the primary, but with the
+    /// second monitor on the left the pen landed on that monitor.
+    #[test]
+    fn primary_with_a_monitor_on_its_left() {
+        let vscreen = (-1920, 0, 1920 + 2560, 1440);
+        let t = AffineTransform::from_normalized_to_rect(0, 0, 2560, 1440, 0);
+        let (x0, y0) = t.map_to_vmulti(0.0, 0.0, vscreen);
+        // Desktop x = 0 is 1920 px into the virtual screen.
+        let want = (1920.0 / 4480.0 * 32767.0_f32).round() as u16;
+        assert!(
+            x0.abs_diff(want) <= 1,
+            "primary's left edge at {x0}, want {want}"
+        );
+        assert_eq!(y0, 0);
+        assert_eq!(t.map_to_vmulti(1.0, 1.0, vscreen), (32767, 32767));
+    }
+
+    /// A monitor above the primary shifts the vertical origin the same way.
+    #[test]
+    fn primary_with_a_monitor_above_it() {
+        let vscreen = (0, -1080, 2560, 1080 + 1440);
+        let t = AffineTransform::from_normalized_to_rect(0, 0, 2560, 1440, 0);
+        let (_, y0) = t.map_to_vmulti(0.0, 0.0, vscreen);
+        let want = (1080.0 / 2520.0 * 32767.0_f32).round() as u16;
+        assert!(
+            y0.abs_diff(want) <= 1,
+            "primary's top edge at {y0}, want {want}"
+        );
     }
 
     #[test]
