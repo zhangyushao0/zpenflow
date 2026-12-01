@@ -275,11 +275,18 @@ impl Default for SessionConfig {
 #[derive(Default)]
 struct Stats {
     frames: AtomicU32,
+    /// Frames `frame_pump` skipped while waiting for a keyframe after the
+    /// queue dropped frames. Reported as dropped in the telemetry.
+    frames_skipped: AtomicU32,
     queue_depth: AtomicU32,
     encode_us_ring: StdMutex<VecDeque<u32>>,
 }
 
 const ENCODE_RING_CAPACITY: usize = 256;
+
+/// How often `frame_pump` repeats its IDR request while it waits for a
+/// keyframe after dropped frames.
+const RESYNC_IDR_RETRY: Duration = Duration::from_millis(500);
 
 impl Stats {
     fn record_encode_us(&self, us: u32) {
@@ -1081,13 +1088,20 @@ async fn frame_pump(
     motion_idr_min_interval: Duration,
 ) {
     let mut last_motion_idr = Instant::now() - motion_idr_min_interval;
+    // Set when overflow dropped frames: everything up to the next keyframe
+    // references a frame the tablet never got, so it would smear the
+    // picture until the encoder's next natural IDR. Skip it instead (the
+    // tablet holds the last good frame) and ask for an IDR right away.
+    let mut resync_since: Option<Instant> = None;
+    let mut last_resync_idr = Instant::now();
     loop {
         let q = queue.clone();
-        let pop = tokio::task::spawn_blocking(move || q.pop_timeout(Duration::from_millis(200)));
+        let pop =
+            tokio::task::spawn_blocking(move || q.pop_timeout_marked(Duration::from_millis(200)));
         tokio::select! {
             _ = stop.notified() => return,
             r = pop => {
-                let pkt = match r {
+                let (pkt, gap) = match r {
                     Ok(Some(p)) => p,
                     // Closed = the producer is gone for good (engine
                     // stopped or failed); an open, empty queue just means
@@ -1096,6 +1110,32 @@ async fn frame_pump(
                     Ok(None) => continue,
                     Err(_) => return,
                 };
+                if pkt.is_keyframe {
+                    if let Some(since) = resync_since.take() {
+                        eprintln!(
+                            "[frame_pump] resynced on a keyframe after {:?}",
+                            since.elapsed()
+                        );
+                    }
+                } else {
+                    if gap && resync_since.is_none() {
+                        eprintln!(
+                            "[frame_pump] frames dropped (consumer too slow); skipping to the next keyframe"
+                        );
+                        resync_since = Some(Instant::now());
+                        last_resync_idr = Instant::now() - RESYNC_IDR_RETRY;
+                    }
+                    if resync_since.is_some() {
+                        // The engine coalesces requests; re-ask now and then
+                        // in case one was swallowed by a pending IDR.
+                        if last_resync_idr.elapsed() >= RESYNC_IDR_RETRY {
+                            let _ = idr_tx.send(());
+                            last_resync_idr = Instant::now();
+                        }
+                        stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
                 let is_keyframe = pkt.is_keyframe;
                 let coded_len = pkt.bytes.len();
                 let encode_us = pkt.encode_us;
@@ -1158,7 +1198,10 @@ async fn telemetry_pump(
             _ = interval.tick() => {
                 let frames = stats.frames.swap(0, Ordering::Relaxed);
                 let queue_stats = queue.stats();
-                let dropped = queue_stats.dropped_overflow as u32;
+                // Cumulative: dropped by the queue plus skipped while
+                // waiting for a keyframe; both never reach the tablet.
+                let dropped = (queue_stats.dropped_overflow as u32)
+                    .saturating_add(stats.frames_skipped.load(Ordering::Relaxed));
                 let depth = queue_stats.depth.min(u8::MAX as usize) as u8;
                 let (encode_us_avg, encode_us_p99) = stats.encode_us_summary();
                 let t = Telemetry {
@@ -1433,5 +1476,71 @@ mod tests {
             .await
             .expect("frame_pump kept running after the queue closed")
             .unwrap();
+    }
+
+    fn packet(pts: i64, key: bool) -> EncodedPacket {
+        EncodedPacket {
+            bytes: vec![pts as u8; 4],
+            pts_ns: pts,
+            is_keyframe: key,
+            encode_us: None,
+        }
+    }
+
+    /// Frames the PTS values the pump wrote, in order.
+    fn written_pts(buf: &[u8]) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut rest = buf;
+        while rest.len() >= 5 {
+            let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+            let payload = &rest[5..5 + len];
+            out.push(i64::from_be_bytes(payload[..8].try_into().unwrap()));
+            rest = &rest[5 + len..];
+        }
+        out
+    }
+
+    /// When the queue overflows, the oldest frames are dropped. The frames
+    /// after the gap reference frames the tablet never got, so sending them
+    /// smears the picture until the next keyframe (up to the GOP length).
+    /// The pump must skip them, ask for an IDR, and resume at the keyframe.
+    #[tokio::test]
+    async fn frame_pump_resyncs_on_a_keyframe_after_dropped_frames() {
+        let queue = penflow_core::packet_queue::PacketQueue::<EncodedPacket>::new(2);
+        // Capacity 2: pushing 1..=4 drops 1 (the keyframe) and 2.
+        queue.push(packet(1, true));
+        queue.push(packet(2, false));
+        queue.push(packet(3, false));
+        queue.push(packet(4, false));
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>> =
+            Arc::new(Mutex::new(Box::new(client)));
+        let (idr_tx, mut idr_rx) = tokio::sync::mpsc::unbounded_channel();
+        let pump = tokio::spawn(frame_pump(
+            queue.clone(),
+            writer,
+            Arc::new(Stats::default()),
+            Arc::new(tokio::sync::Notify::new()),
+            idr_tx,
+            None,
+            Duration::from_millis(250),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), idr_rx.recv())
+            .await
+            .expect("no IDR requested after frames were dropped")
+            .unwrap();
+        queue.push(packet(5, true));
+        queue.push(packet(6, false));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        queue.close();
+        tokio::time::timeout(Duration::from_secs(2), pump)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(written_pts(&buf), vec![5, 6]);
     }
 }

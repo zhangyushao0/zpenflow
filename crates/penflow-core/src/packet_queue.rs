@@ -26,6 +26,9 @@ struct Inner<T> {
     /// Counter of packets that the producer queued but were dropped before a
     /// consumer could read them. The pipeline can surface this as telemetry.
     dropped_overflow: u64,
+    /// An overflow dropped the item just before the current front, so the
+    /// next item popped does not follow the previous one popped.
+    gap: bool,
 }
 
 impl<T> PacketQueue<T> {
@@ -36,6 +39,7 @@ impl<T> PacketQueue<T> {
                 capacity: capacity.max(1),
                 closed: false,
                 dropped_overflow: 0,
+                gap: false,
             }),
             cv: Condvar::new(),
         })
@@ -52,6 +56,7 @@ impl<T> PacketQueue<T> {
         if g.deque.len() == g.capacity {
             let _ = g.deque.pop_front();
             g.dropped_overflow = g.dropped_overflow.saturating_add(1);
+            g.gap = true;
         }
         g.deque.push_back(item);
         let dropped = g.dropped_overflow;
@@ -65,6 +70,7 @@ impl<T> PacketQueue<T> {
         let mut g = self.inner.lock().unwrap();
         loop {
             if let Some(item) = g.deque.pop_front() {
+                g.gap = false;
                 return Some(item);
             }
             if g.closed {
@@ -76,11 +82,19 @@ impl<T> PacketQueue<T> {
 
     /// Block up to `timeout`. Returns Some(packet), or None on timeout/close.
     pub fn pop_timeout(&self, timeout: Duration) -> Option<T> {
+        self.pop_timeout_marked(timeout).map(|(item, _)| item)
+    }
+
+    /// Like [`pop_timeout`](Self::pop_timeout), and also says whether
+    /// overflow dropped anything between the previous pop and this item.
+    /// For video that means this frame's references may be gone.
+    pub fn pop_timeout_marked(&self, timeout: Duration) -> Option<(T, bool)> {
         let deadline = Instant::now() + timeout;
         let mut g = self.inner.lock().unwrap();
         loop {
             if let Some(item) = g.deque.pop_front() {
-                return Some(item);
+                let gap = std::mem::take(&mut g.gap);
+                return Some((item, gap));
             }
             if g.closed {
                 return None;
@@ -146,6 +160,18 @@ mod tests {
         assert_eq!(q.pop_blocking(), Some(3));
         assert_eq!(q.pop_blocking(), Some(4));
         assert_eq!(q.stats().dropped_overflow, 2);
+    }
+
+    #[test]
+    fn pop_reports_a_gap_after_overflow() {
+        let q = PacketQueue::<u32>::new(2);
+        q.push(1);
+        assert_eq!(q.pop_timeout_marked(Duration::ZERO), Some((1, false)));
+        q.push(2);
+        q.push(3);
+        q.push(4); // 2 is dropped: 3 does not follow 1
+        assert_eq!(q.pop_timeout_marked(Duration::ZERO), Some((3, true)));
+        assert_eq!(q.pop_timeout_marked(Duration::ZERO), Some((4, false)));
     }
 
     #[test]
