@@ -396,6 +396,28 @@ fn log_diagnostic(msg: &str) {
     let _ = writeln!(f, "[{now}] {msg}");
 }
 
+/// The monitor to capture when no virtual display is used: the primary
+/// display (desktop origin at 0,0), not whichever attached output DXGI
+/// happens to enumerate first. On a PC with two GPUs, or with the main
+/// screen on the second output, the first one is often a side monitor,
+/// and duplicate mode mirrored the wrong screen. Software adapters are
+/// skipped; `exclude_virtual` also skips virtual displays (duplicate mode
+/// must mirror a real screen).
+fn pick_capture_monitor(
+    monitors: &[penflow_core::monitors::MonitorInfo],
+    exclude_virtual: bool,
+) -> Option<penflow_core::monitors::MonitorInfo> {
+    let usable = || {
+        monitors.iter().filter(move |m| {
+            m.attached_to_desktop && !m.adapter_is_software && !(exclude_virtual && m.looks_virtual)
+        })
+    };
+    usable()
+        .find(|m| m.desktop_coords.0 == 0 && m.desktop_coords.1 == 0)
+        .or_else(|| usable().next())
+        .cloned()
+}
+
 fn build_session_config(settings: &SharedSettings) -> SessionConfig {
     let s = settings.read().expect("settings poisoned").clone();
 
@@ -437,19 +459,12 @@ fn build_session_config(settings: &SharedSettings) -> SessionConfig {
     // redundant after the disable above, but kept as a fallback for
     // when that failed (UAC denied, no controller found).
     let monitors = Engine::list_monitors().unwrap_or_default();
-    let attached = if matches!(s.topology, settings::TopologyMode::Duplicate) {
-        monitors
-            .iter()
-            .find(|m| m.attached_to_desktop && !m.adapter_is_software && !m.looks_virtual)
-            .cloned()
-            .unwrap_or_else(|| monitors.first().cloned().unwrap_or_else(stub_monitor))
-    } else {
-        monitors
-            .iter()
-            .find(|m| m.attached_to_desktop && !m.adapter_is_software)
-            .cloned()
-            .unwrap_or_else(|| monitors.first().cloned().unwrap_or_else(stub_monitor))
-    };
+    let attached = pick_capture_monitor(
+        &monitors,
+        matches!(s.topology, settings::TopologyMode::Duplicate),
+    )
+    .or_else(|| monitors.first().cloned())
+    .unwrap_or_else(stub_monitor);
 
     // Best-effort VDD detection. If it fails or isn't installed, we fall
     // back to capturing whatever physical monitor was selected. Duplicate
@@ -654,6 +669,45 @@ fn stub_monitor() -> penflow_core::monitors::MonitorInfo {
 mod tests {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_E, VK_F1};
+
+    fn mon(name: &str, x: i32, y: i32, virt: bool) -> penflow_core::monitors::MonitorInfo {
+        penflow_core::monitors::MonitorInfo {
+            device_name: name.into(),
+            width: 1920,
+            height: 1080,
+            desktop_coords: (x, y, x + 1920, y + 1080),
+            attached_to_desktop: true,
+            looks_virtual: virt,
+            ..stub_monitor()
+        }
+    }
+
+    #[test]
+    fn capture_prefers_the_primary_display_over_enumeration_order() {
+        // DXGI lists the left side monitor first; the primary is second.
+        let ms = [mon("side", -1920, 0, false), mon("main", 0, 0, false)];
+        assert_eq!(pick_capture_monitor(&ms, true).unwrap().device_name, "main");
+        assert_eq!(
+            pick_capture_monitor(&ms, false).unwrap().device_name,
+            "main"
+        );
+    }
+
+    #[test]
+    fn duplicate_mode_skips_a_virtual_primary() {
+        let ms = [mon("vdd", 0, 0, true), mon("real", 1920, 0, false)];
+        assert_eq!(pick_capture_monitor(&ms, true).unwrap().device_name, "real");
+        assert_eq!(pick_capture_monitor(&ms, false).unwrap().device_name, "vdd");
+    }
+
+    #[test]
+    fn detached_or_software_outputs_are_never_picked() {
+        let mut off = mon("off", 0, 0, false);
+        off.attached_to_desktop = false;
+        let mut sw = mon("basic", 0, 0, false);
+        sw.adapter_is_software = true;
+        assert!(pick_capture_monitor(&[off, sw], false).is_none());
+    }
 
     #[test]
     fn parses_letters_case_insensitively() {
