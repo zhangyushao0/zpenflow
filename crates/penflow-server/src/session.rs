@@ -87,6 +87,17 @@ pub enum SessionError {
     #[error("VDD lifecycle: {0}")]
     Vdd(#[from] VddError),
 
+    /// Starting capture + encode failed. `detail` is the configuration
+    /// that was attempted, so a bug report shows what failed and with what.
+    #[error("could not start video [{detail}]: {source}")]
+    EngineStart {
+        /// Resolution, rate, codec, monitor and adapter attempted.
+        detail: String,
+        /// The engine error (names the failing API where known).
+        #[source]
+        source: penflow_core::EngineError,
+    },
+
     /// The capture/encode thread stopped mid-session; the video is gone.
     #[error("video capture/encode stopped: {0}")]
     EngineStopped(String),
@@ -542,12 +553,32 @@ impl Session {
         //    multi-second e2e (the gap between session_start and pipeline
         //    init is the VDD enable + settle + engine bring-up time, ~2 s
         //    on a cold start).
+        let engine_detail = format!(
+            "{}x{}@{} {:?} {} Mbps on {} \"{}\" (adapter \"{}\", vendor 0x{:04X})",
+            capture_monitor.width,
+            capture_monitor.height,
+            self.cfg.fps,
+            self.cfg.codec,
+            self.cfg.bitrate_bps / 1_000_000,
+            capture_monitor.device_name,
+            if capture_monitor.looks_virtual {
+                "virtual"
+            } else {
+                "monitor"
+            },
+            capture_monitor.adapter_name,
+            capture_monitor.adapter_vendor_id,
+        );
         let engine = Engine::builder(capture_monitor)
             .codec(self.cfg.codec)
             .bitrate_bps(self.cfg.bitrate_bps)
             .fps(self.cfg.fps)
             .pts_epoch(session_start)
-            .start()?;
+            .start()
+            .map_err(|source| SessionError::EngineStart {
+                detail: engine_detail,
+                source,
+            })?;
 
         // 5. Build the unified pen+touch injector and the input→output
         //    coordinate transform. InputInjector::new sets

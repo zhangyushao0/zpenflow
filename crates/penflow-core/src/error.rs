@@ -13,8 +13,18 @@ use thiserror::Error;
 pub enum EngineError {
     /// Pass-through for any Windows API failure that doesn't need
     /// engine-specific handling. Holds the original HRESULT + message.
-    #[error("Windows API call failed: {0}")]
+    /// Prefer [`EngineError::Api`] (via [`ApiContext::api`]) where the
+    /// failing call is known: bug reports then say which call failed.
+    #[error("Windows API call failed: {} (HRESULT 0x{:08X})", .0.message(), .0.code().0)]
     Win32(#[from] windows::core::Error),
+
+    /// A named Windows API call failed.
+    #[error("{op} failed: {} (HRESULT 0x{:08X})", .source.message(), .source.code().0)]
+    Api {
+        op: &'static str,
+        #[source]
+        source: windows::core::Error,
+    },
 
     /// `IDXGIFactory6::EnumAdapterByGpuPreference` (or similar) returned no
     /// adapter. Should never happen on a real Windows install — typically
@@ -69,3 +79,55 @@ pub enum EngineError {
 }
 
 pub type EngineResult<T> = Result<T, EngineError>;
+
+/// Attach the failing API's name to a Windows error.
+pub trait ApiContext<T> {
+    fn api(self, op: &'static str) -> EngineResult<T>;
+}
+
+impl<T> ApiContext<T> for windows::core::Result<T> {
+    fn api(self, op: &'static str) -> EngineResult<T> {
+        self.map_err(|source| EngineError::Api { op, source })
+    }
+}
+
+impl<T> ApiContext<T> for EngineResult<T> {
+    /// Names an anonymous `Win32` error; other variants pass through.
+    fn api(self, op: &'static str) -> EngineResult<T> {
+        self.map_err(|e| match e {
+            EngineError::Win32(source) => EngineError::Api { op, source },
+            other => other,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_errors_name_the_call_and_show_the_hresult() {
+        let e: EngineResult<()> = Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x8007_0057u32 as i32,
+        )))
+        .api("IMFTransform::SetOutputType");
+        let text = e.unwrap_err().to_string();
+        assert!(
+            text.starts_with("IMFTransform::SetOutputType failed: "),
+            "{text}"
+        );
+        assert!(text.ends_with("(HRESULT 0x80070057)"), "{text}");
+
+        let anon = EngineError::Win32(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x887A_0004u32 as i32,
+        )))
+        .to_string();
+        assert!(anon.contains("HRESULT 0x887A0004"), "{anon}");
+    }
+
+    #[test]
+    fn api_context_keeps_engine_variants() {
+        let e: EngineResult<()> = Err(EngineError::NoCompatibleEncoder);
+        assert!(matches!(e.api("x"), Err(EngineError::NoCompatibleEncoder)));
+    }
+}

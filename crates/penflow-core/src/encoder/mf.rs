@@ -28,6 +28,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 
 use crate::d3d11::D3d11Context;
+use crate::error::ApiContext;
 use crate::error::{EngineError, EngineResult};
 
 use super::{Codec, EncodeSession, EncodedPacket, EncoderBackend, PixelFormat, SessionConfig};
@@ -40,7 +41,7 @@ fn ensure_mf_started() -> EngineResult<()> {
     if MF_INITIALIZED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
+    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).api("MFStartup")? };
     Ok(())
 }
 
@@ -132,7 +133,11 @@ impl MfSession {
         //    match plus subtype filter so we get NVIDIA's H.264 MFT vs the
         //    HEVC one based on `cfg.codec`).
         let activate = pick_mft_for_adapter(ctx.adapter_vendor_id, cfg.codec)?;
-        let transform: IMFTransform = unsafe { activate.ActivateObject()? };
+        let transform: IMFTransform = unsafe {
+            activate
+                .ActivateObject()
+                .api("IMFActivate::ActivateObject (encoder MFT)")?
+        };
 
         // 2. Async-unlock BEFORE anything else (gate-1 finding).
         let attrs = unsafe { transform.GetAttributes()? };
@@ -142,13 +147,19 @@ impl MfSession {
         // 3. Bind the D3D11 device manager so MF can take DXGI samples.
         let dev_mgr = create_dev_mgr(ctx)?;
         unsafe {
-            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev_mgr.as_raw() as usize)?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev_mgr.as_raw() as usize)
+                .api("IMFTransform::ProcessMessage(SET_D3D_MANAGER)")?;
         }
 
         // 4. Output type — codec-specific subtype + profile.
         let out_type = unsafe { MFCreateMediaType()? };
         configure_video_output_type(&out_type, &cfg)?;
-        unsafe { transform.SetOutputType(0, &out_type, 0)? };
+        unsafe {
+            transform
+                .SetOutputType(0, &out_type, 0)
+                .api("IMFTransform::SetOutputType")?
+        };
 
         // 5. Input type (NV12) — colour-space attrs on this side so the
         //    encoder writes matching VUI metadata.
@@ -180,9 +191,16 @@ impl MfSession {
                 );
                 let retry = unsafe { MFCreateMediaType()? };
                 configure_nv12_input_type(&retry, &cfg, false)?;
-                unsafe { transform.SetInputType(0, &retry, 0)? };
+                unsafe {
+                    transform
+                        .SetInputType(0, &retry, 0)
+                        .api("IMFTransform::SetInputType (NV12, no nominal range)")?
+                };
             } else {
-                return Err(e.into());
+                return Err(EngineError::Api {
+                    op: "IMFTransform::SetInputType (NV12)",
+                    source: e,
+                });
             }
         }
 
@@ -192,12 +210,14 @@ impl MfSession {
             &codec_api,
             &CODECAPI_AVEncCommonRateControlMode,
             eAVEncCommonRateControlMode_CBR.0 as u32,
-        )?;
+        )
+        .api("ICodecAPI::SetValue(RateControlMode = CBR)")?;
         set_codec_ui4(
             &codec_api,
             &CODECAPI_AVEncCommonMeanBitRate,
             cfg.bitrate_bps,
-        )?;
+        )
+        .api("ICodecAPI::SetValue(MeanBitRate)")?;
         let _ = set_codec_bool(&codec_api, &CODECAPI_AVLowLatencyMode, true);
         // `AVEncCommonRealTime` is independent of `AVLowLatencyMode` — it
         // tells the MFT "this is a real-time stream, prefer latency over
@@ -228,9 +248,15 @@ impl MfSession {
 
         // 7. Begin streaming.
         unsafe {
-            transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+                .api("IMFTransform::ProcessMessage(FLUSH)")?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .api("IMFTransform::ProcessMessage(BEGIN_STREAMING)")?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .api("IMFTransform::ProcessMessage(START_OF_STREAM)")?;
         }
 
         let event_gen: IMFMediaEventGenerator = transform.cast()?;
@@ -629,9 +655,12 @@ fn read_mft_vendor_id(activate: &IMFActivate) -> Option<String> {
 fn create_dev_mgr(ctx: &D3d11Context) -> EngineResult<IMFDXGIDeviceManager> {
     let mut token: u32 = 0;
     let mut mgr: Option<IMFDXGIDeviceManager> = None;
-    unsafe { MFCreateDXGIDeviceManager(&mut token, &mut mgr)? };
+    unsafe { MFCreateDXGIDeviceManager(&mut token, &mut mgr).api("MFCreateDXGIDeviceManager")? };
     let mgr = mgr.ok_or(EngineError::NotInitialized)?;
-    unsafe { mgr.ResetDevice(&ctx.device, token)? };
+    unsafe {
+        mgr.ResetDevice(&ctx.device, token)
+            .api("IMFDXGIDeviceManager::ResetDevice")?
+    };
     Ok(mgr)
 }
 
