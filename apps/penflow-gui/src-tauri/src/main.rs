@@ -6,6 +6,7 @@
 mod os;
 mod service;
 mod settings;
+mod single_instance;
 
 use std::sync::{Arc, RwLock};
 
@@ -316,6 +317,22 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    // One GUI per session (after the hand-off above, so the copy that hands
+    // over never holds the guard). A second launch shows the running
+    // copy's window and exits; it waits a few seconds first in case that
+    // copy is itself handing over to us.
+    #[cfg(windows)]
+    let instance: &'static single_instance::Guard = match single_instance::acquire(
+        &single_instance::Names::for_app("Penflow"),
+        std::time::Duration::from_secs(5),
+    ) {
+        single_instance::Outcome::First(g) => Box::leak(Box::new(g)),
+        single_instance::Outcome::AlreadyRunning => {
+            eprintln!("[gui] Penflow is already running; asked it to show its window");
+            return std::process::ExitCode::SUCCESS;
+        }
+    };
+
     // Crash-recovery: if a previous Penflow instance died abnormally
     // (Task Manager kill, BSOD, panic before Drop ran) or the MSI
     // installer left VDD in its install-time enabled state, the device
@@ -416,6 +433,16 @@ fn main() -> std::process::ExitCode {
                         }
                     })
                     .build(app)?;
+
+                // Another launch asks us to come to the front.
+                #[cfg(windows)]
+                {
+                    let handle = app.handle().clone();
+                    single_instance::listen(instance, move || {
+                        let h = handle.clone();
+                        let _ = handle.run_on_main_thread(move || show_main_window(&h));
+                    });
+                }
 
                 // Auto-start the service on launch.
                 let svc = Arc::clone(&service);
