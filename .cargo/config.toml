@@ -1,0 +1,6 @@
+# Link the C runtime statically on Windows. Without it the binaries need
+# the VC++ redistributable (VCRUNTIME140.dll, VCRUNTIME140_1.dll), which a
+# fresh Windows doesn't have: Penflow then fails to start with "the code
+# execution cannot proceed because VCRUNTIME140_1.dll was not found".
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
