@@ -7,6 +7,7 @@
 //! without changing the trait surface.
 
 #[cfg(windows)]
+pub mod level;
 pub mod mf;
 pub mod sps_patcher;
 pub mod stall;
