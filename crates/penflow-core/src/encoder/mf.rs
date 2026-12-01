@@ -311,7 +311,34 @@ impl MfSession {
         }
     }
 
+    /// Pull one output sample. An MFT may answer `ProcessOutput` with
+    /// `MF_E_TRANSFORM_STREAM_CHANGE` (Intel's hardware encoders do, e.g.
+    /// on the first output): that is not an error. The client must take
+    /// the MFT's new output type and ask again, and the pending output is
+    /// still there. This used to end the session.
     fn collect_output_packet(&mut self) -> EngineResult<Option<EncodedPacket>> {
+        let mut renegotiated = false;
+        loop {
+            match self.collect_output_packet_once() {
+                Err(e) if !renegotiated && is_stream_change(&e) => {
+                    self.renegotiate_output_type()?;
+                    renegotiated = true;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn renegotiate_output_type(&mut self) -> EngineResult<()> {
+        let t = unsafe { self.transform.GetOutputAvailableType(STREAM_ID, 0) }
+            .api("IMFTransform::GetOutputAvailableType (stream change)")?;
+        unsafe { self.transform.SetOutputType(STREAM_ID, &t, 0) }
+            .api("IMFTransform::SetOutputType (stream change)")?;
+        eprintln!("[mf] encoder changed its output format; took the new output type");
+        Ok(())
+    }
+
+    fn collect_output_packet_once(&mut self) -> EngineResult<Option<EncodedPacket>> {
         let info = unsafe { self.transform.GetOutputStreamInfo(STREAM_ID)? };
         let provides = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
 
@@ -546,6 +573,16 @@ const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// An MFT reports failures as events with a failing status (`MEError`,
 /// or any event whose status is an error); they used to be ignored.
+/// `MF_E_TRANSFORM_STREAM_CHANGE`, however it was wrapped.
+fn is_stream_change(e: &EngineError) -> bool {
+    match e {
+        EngineError::Win32(w) | EngineError::Api { source: w, .. } => {
+            w.code() == MF_E_TRANSFORM_STREAM_CHANGE
+        }
+        _ => false,
+    }
+}
+
 fn check_event_status(event: &IMFMediaEvent) -> EngineResult<()> {
     let status = unsafe { event.GetStatus()? };
     if status.is_err() {
@@ -918,6 +955,18 @@ fn first_nal_is_idr(bytes: &[u8], codec: Codec) -> bool {
 mod tests {
     use super::*;
     use crate::color::{create_bgra_keepalive_texture, ColorConverter};
+
+    #[test]
+    fn stream_change_is_recognised_however_wrapped() {
+        let raw = windows::core::Error::from(MF_E_TRANSFORM_STREAM_CHANGE);
+        assert!(is_stream_change(&EngineError::Win32(raw.clone())));
+        assert!(is_stream_change(&EngineError::Api {
+            op: "IMFTransform::ProcessOutput",
+            source: raw,
+        }));
+        let other = windows::core::Error::from(MF_E_TRANSFORM_NEED_MORE_INPUT);
+        assert!(!is_stream_change(&EngineError::Win32(other)));
+    }
 
     fn run_codec_smoke(codec: Codec) {
         let backend = MfBackend::new().expect("MfBackend");
