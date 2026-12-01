@@ -254,6 +254,21 @@ fn main() -> std::process::ExitCode {
         return penflow_server::vdd::helper_main(&argv[1..]);
     }
 
+    // One GUI per session, decided before anything with side effects: a
+    // second launch must not rotate the running copy's log file or touch
+    // the autostart entry. It shows the running copy's window and exits.
+    // A launch that finds the guard taken waits a few seconds first: the
+    // admin hand-off below starts the elevated copy and then exits, which
+    // releases the guard to it.
+    #[cfg(windows)]
+    let instance: &'static single_instance::Guard = match single_instance::acquire(
+        &single_instance::Names::for_app("Penflow"),
+        std::time::Duration::from_secs(5),
+    ) {
+        single_instance::Outcome::First(g) => Box::leak(Box::new(g)),
+        single_instance::Outcome::AlreadyRunning => return std::process::ExitCode::SUCCESS,
+    };
+
     // Release builds have no console: send every eprintln! diagnostic
     // (engine, session, transport) to %APPDATA%\Penflow\logs\penflow.log,
     // keeping the previous 5 runs. Debug builds keep the console.
@@ -317,22 +332,6 @@ fn main() -> std::process::ExitCode {
             std::process::exit(0);
         }
     }
-
-    // One GUI per session (after the hand-off above, so the copy that hands
-    // over never holds the guard). A second launch shows the running
-    // copy's window and exits; it waits a few seconds first in case that
-    // copy is itself handing over to us.
-    #[cfg(windows)]
-    let instance: &'static single_instance::Guard = match single_instance::acquire(
-        &single_instance::Names::for_app("Penflow"),
-        std::time::Duration::from_secs(5),
-    ) {
-        single_instance::Outcome::First(g) => Box::leak(Box::new(g)),
-        single_instance::Outcome::AlreadyRunning => {
-            eprintln!("[gui] Penflow is already running; asked it to show its window");
-            return std::process::ExitCode::SUCCESS;
-        }
-    };
 
     // Crash-recovery: if a previous Penflow instance died abnormally
     // (Task Manager kill, BSOD, panic before Drop ran) or the MSI
