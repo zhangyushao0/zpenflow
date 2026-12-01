@@ -192,7 +192,10 @@ class PenflowClient(
                     out,
                     Protocol.MSG_HELLO_ANDROID,
                     Protocol.encodeHelloAndroid(
-                        protocolVersion = 0,
+                        // 1 = our pen LEAVE is a real proximity exit (the
+                        // HOVER_EXIT before each touch-down is filtered), so
+                        // the PC may release held barrel bindings on leave.
+                        protocolVersion = 1,
                         displayWidth = deviceCaps.displayWidth,
                         displayHeight = deviceCaps.displayHeight,
                         penMaxPressure = deviceCaps.penMaxPressure,
