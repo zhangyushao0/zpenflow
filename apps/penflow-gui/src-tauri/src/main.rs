@@ -50,7 +50,12 @@ fn save_settings(state: tauri::State<'_, AppState>, new: Settings) -> Result<(),
     // The scheduled task variant is what makes "no UAC on subsequent
     // launches" possible: HIGHEST run-level tasks bypass the consent
     // dialog when triggered. Cost: one UAC at task-create time.
-    if new.run_as_admin {
+    //
+    // Outside Program Files (portable copy, dev build) there is no task:
+    // run_as_admin then elevates through UAC on each launch, and
+    // autostart uses the Run key.
+    let task_allowed = os::admin_task_allowed();
+    if uses_admin_task(&new, task_allowed) {
         // Drop any HKCU Run autostart — the task replaces it. Doing
         // this first means a failure to set up the task leaves the
         // user without a duplicate launcher.
@@ -66,7 +71,7 @@ fn save_settings(state: tauri::State<'_, AppState>, new: Settings) -> Result<(),
         if let Err(e) = os::delete_admin_task() {
             return Err(format!("admin task delete failed: {e}"));
         }
-        if let Err(e) = os::set_autostart(wants_run_key(&new)) {
+        if let Err(e) = os::set_autostart(wants_run_key(&new, task_allowed)) {
             return Err(format!("autostart toggle failed: {e}"));
         }
     }
@@ -197,11 +202,20 @@ async fn install_vdd(
     Ok(())
 }
 
-/// Whether the HKCU Run entry should exist: only for autostart without
-/// run_as_admin (with it, the scheduled task's logon trigger starts
-/// Penflow). See the table in `save_settings`.
-fn wants_run_key(s: &Settings) -> bool {
-    s.autostart && !s.run_as_admin
+/// Whether the HKCU Run entry should exist: for autostart, unless the
+/// admin scheduled task's logon trigger starts Penflow instead. See the
+/// table in `save_settings`.
+fn wants_run_key(s: &Settings, task_allowed: bool) -> bool {
+    s.autostart && !uses_admin_task(s, task_allowed)
+}
+
+/// Whether "run as administrator" is served by the no-UAC scheduled
+/// task. The task runs Penflow's exe elevated on demand, so it is only
+/// safe when that exe can't be swapped by a normal user process
+/// (`os::admin_task_allowed`); otherwise every launch elevates through
+/// a UAC prompt instead.
+fn uses_admin_task(s: &Settings, task_allowed: bool) -> bool {
+    s.run_as_admin && task_allowed
 }
 /// Restore + focus the main window after a tray click or the "Show"
 /// menu item. Handles the un-minimized + hidden combo (clicking X
@@ -298,7 +312,8 @@ fn main() -> std::process::ExitCode {
     // launch so manual edits to the Run key don't drift out of band. Same
     // rule as save_settings: with run_as_admin the scheduled task does the
     // logon start, and a Run entry as well meant two launches per logon.
-    if let Err(e) = os::set_autostart(wants_run_key(&initial_settings)) {
+    let task_allowed = os::admin_task_allowed();
+    if let Err(e) = os::set_autostart(wants_run_key(&initial_settings, task_allowed)) {
         eprintln!("[gui] autostart sync failed: {e}");
     }
 
@@ -314,7 +329,7 @@ fn main() -> std::process::ExitCode {
     // yet, or task got deleted out-of-band).
     if initial_settings.run_as_admin && !os::is_elevated() {
         let mut handed_off = false;
-        if os::has_admin_task() {
+        if task_allowed && os::has_admin_task() {
             match os::run_admin_task() {
                 Ok(()) => {
                     eprintln!("[gui] handed off via scheduled task (no UAC)");
@@ -345,9 +360,18 @@ fn main() -> std::process::ExitCode {
     // from the current definition (no UAC needed when elevated). Tasks
     // created by older versions kept Task Scheduler's defaults, which stop
     // Penflow on battery and after 72 hours; this updates them in place.
-    if initial_settings.run_as_admin && os::is_elevated() {
-        if let Err(e) = os::create_admin_task(initial_settings.autostart) {
-            eprintln!("[gui] refreshing the admin task failed: {e}");
+    //
+    // Outside Program Files, remove a task instead: it would run an exe
+    // any normal process can replace, i.e. elevation without a prompt.
+    if os::is_elevated() {
+        if uses_admin_task(&initial_settings, task_allowed) {
+            if let Err(e) = os::create_admin_task(initial_settings.autostart) {
+                eprintln!("[gui] refreshing the admin task failed: {e}");
+            }
+        } else if initial_settings.run_as_admin {
+            if let Err(e) = os::delete_admin_task() {
+                eprintln!("[gui] removing the admin task failed: {e}");
+            }
         }
     }
 
@@ -523,18 +547,22 @@ mod autostart_tests {
     #[test]
     fn run_key_only_without_admin_task() {
         let mut s = Settings::default();
-        for (autostart, admin, want) in [
-            (false, false, false),
-            (true, false, true),
-            (false, true, false),
-            (true, true, false),
+        for (autostart, admin, task_allowed, want) in [
+            (false, false, true, false),
+            (true, false, true, true),
+            (false, true, true, false),
+            (true, true, true, false),
+            // Not under Program Files: no task, so autostart needs the Run
+            // key (and the launch then elevates through UAC).
+            (true, true, false, true),
+            (false, true, false, false),
         ] {
             s.autostart = autostart;
             s.run_as_admin = admin;
             assert_eq!(
-                wants_run_key(&s),
+                wants_run_key(&s, task_allowed),
                 want,
-                "autostart={autostart} admin={admin}"
+                "autostart={autostart} admin={admin} task_allowed={task_allowed}"
             );
         }
     }

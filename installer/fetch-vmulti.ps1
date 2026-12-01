@@ -7,7 +7,10 @@
 # driver is up before the user ever opens the GUI.
 #
 # Pinned version: 1.0 (the only published release, 2020-10; binaries
-# stamped 2023-10 — re-signed but unchanged feature set).
+# stamped 2023-10 — re-signed but unchanged feature set). GitHub publishes
+# no digest for this old release; the SHA-256 below was taken on
+# 2026-12-01, and the archive's vmulti.sys matched a driver installed by
+# an earlier Penflow release, with a valid Microsoft-signed catalog.
 #
 # Run from the repo root:
 #   pwsh -File installer\fetch-vmulti.ps1
@@ -28,6 +31,27 @@ $ErrorActionPreference = "Stop"
 $Version = "1.0"
 $Asset   = "VMulti.Driver.zip"
 $Url     = "https://github.com/X9VoiD/vmulti-bin/releases/download/v$Version/$Asset"
+$Sha256  = "CC34F74A6BEE7F3D1FDC3C10AAE27118A359F56A51DE2F5965B7D0D3E353D3A1"
+# Refuse anything but the exact archive we reviewed. These files end up
+# in the installer and run elevated (drivers, adb), so a swapped or
+# corrupted download must fail the build, not ship.
+function Get-VerifiedDownload([string]$Url, [string]$Path, [string]$Sha256, [string]$Tag) {
+    if (Test-Path $Path) {
+        if ((Get-FileHash $Path -Algorithm SHA256).Hash -eq $Sha256) {
+            Write-Host "[$Tag] $Path already cached"
+            return
+        }
+        Write-Host "[$Tag] cached $Path has the wrong SHA-256; downloading again"
+        Remove-Item $Path -Force
+    }
+    Write-Host "[$Tag] downloading $Url"
+    Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
+    $got = (Get-FileHash $Path -Algorithm SHA256).Hash
+    if ($got -ne $Sha256) {
+        Remove-Item $Path -Force
+        throw "[$Tag] SHA-256 mismatch for $Url`n  expected $Sha256`n  got      $got"
+    }
+}
 
 $RepoRoot = Resolve-Path "$PSScriptRoot\.."
 $Cache    = Join-Path $RepoRoot "installer\.cache"
@@ -37,12 +61,8 @@ $ZipPath  = Join-Path $Cache    "vmulti-bin-v$Version.zip"
 New-Item -ItemType Directory -Force -Path $Cache | Out-Null
 New-Item -ItemType Directory -Force -Path $Out   | Out-Null
 
-if (-not (Test-Path $ZipPath)) {
-    Write-Host "[fetch-vmulti] downloading $Url"
-    Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
-} else {
-    Write-Host "[fetch-vmulti] $ZipPath already cached"
-}
+Get-VerifiedDownload $Url $ZipPath $Sha256 "fetch-vmulti"
+
 
 Write-Host "[fetch-vmulti] extracting to $Out"
 Remove-Item -Recurse -Force "$Out\*" -ErrorAction SilentlyContinue

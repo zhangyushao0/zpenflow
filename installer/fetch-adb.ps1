@@ -7,11 +7,13 @@
 # `resolve_through_shim` for why touching the user's PATH adb is a
 # minefield in `windows_subsystem="windows"` parents).
 #
-# We download the LATEST platform-tools rather than pinning a version
-# because Google rotates the URL on every release and old versions
-# stop being hosted. ADB protocol is backward-compatible at the
-# host-tablet wire level for any reasonable pair of versions, so
-# tracking latest is fine for our purposes.
+# Pinned to one platform-tools release and checked against its SHA-256:
+# adb.exe runs elevated when Penflow does, so "whatever latest is today"
+# is not something to ship unreviewed. Google keeps versioned archives
+# hosted. To update: find the new revision in
+# https://dl.google.com/android/repository/repository2-1.xml (it lists
+# the archive's SHA-1), download it, check the SHA-1, and put the new
+# version and SHA-256 here.
 #
 # Run from the repo root:
 #   pwsh -File installer\fetch-adb.ps1
@@ -20,8 +22,30 @@
 
 $ErrorActionPreference = "Stop"
 
-$Asset = "platform-tools-latest-windows.zip"
-$Url   = "https://dl.google.com/android/repository/$Asset"
+$Version = "37.0.3"
+$Sha256  = "89D108360A3BF2924D3BEA837239EDACCC22FD6FF5BEFD3787C4348A9FE4F09D"
+$Asset   = "platform-tools_r$Version-win.zip"
+$Url     = "https://dl.google.com/android/repository/$Asset"
+# Refuse anything but the exact archive we reviewed. These files end up
+# in the installer and run elevated (drivers, adb), so a swapped or
+# corrupted download must fail the build, not ship.
+function Get-VerifiedDownload([string]$Url, [string]$Path, [string]$Sha256, [string]$Tag) {
+    if (Test-Path $Path) {
+        if ((Get-FileHash $Path -Algorithm SHA256).Hash -eq $Sha256) {
+            Write-Host "[$Tag] $Path already cached"
+            return
+        }
+        Write-Host "[$Tag] cached $Path has the wrong SHA-256; downloading again"
+        Remove-Item $Path -Force
+    }
+    Write-Host "[$Tag] downloading $Url"
+    Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
+    $got = (Get-FileHash $Path -Algorithm SHA256).Hash
+    if ($got -ne $Sha256) {
+        Remove-Item $Path -Force
+        throw "[$Tag] SHA-256 mismatch for $Url`n  expected $Sha256`n  got      $got"
+    }
+}
 
 $RepoRoot = Resolve-Path "$PSScriptRoot\.."
 $Cache    = Join-Path $RepoRoot "installer\.cache"
@@ -31,12 +55,8 @@ $ZipPath  = Join-Path $Cache    $Asset
 New-Item -ItemType Directory -Force -Path $Cache | Out-Null
 New-Item -ItemType Directory -Force -Path $Out   | Out-Null
 
-if (-not (Test-Path $ZipPath)) {
-    Write-Host "[fetch-adb] downloading $Url"
-    Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
-} else {
-    Write-Host "[fetch-adb] $ZipPath already cached"
-}
+Get-VerifiedDownload $Url $ZipPath $Sha256 "fetch-adb"
+
 
 Write-Host "[fetch-adb] extracting to $Out"
 Remove-Item -Recurse -Force "$Out\*" -ErrorAction SilentlyContinue
@@ -50,7 +70,7 @@ New-Item -ItemType Directory -Force -Path $Temp | Out-Null
 
 Expand-Archive -Path $ZipPath -DestinationPath $Temp -Force
 
-# Layout in platform-tools-latest-windows.zip:
+# Layout in the platform-tools zip:
 #   platform-tools/adb.exe
 #   platform-tools/AdbWinApi.dll
 #   platform-tools/AdbWinUsbApi.dll

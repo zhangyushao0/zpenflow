@@ -384,7 +384,49 @@ pub fn write_vdd_settings_file(
         }
     }
     let xml = render_vdd_settings_xml(s.vdd_resolution);
-    std::fs::write(path, xml)
+    refuse_reparse_points(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: never write through a link.
+        opts.custom_flags(0x0020_0000);
+    }
+    let mut f = opts.open(path)?;
+    std::io::Write::write_all(&mut f, xml.as_bytes())
+}
+
+/// `C:\VirtualDisplayDriver` is created by the VDD driver under the
+/// drive root, so it inherits "Authenticated Users: Modify": any local
+/// user can replace it with a junction or the file with a link. Penflow
+/// often writes here elevated; following such a link would let a normal
+/// user aim an administrator write at any folder. Refuse instead.
+fn refuse_reparse_points(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        for p in [Some(path), path.parent()].into_iter().flatten() {
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} is a link or junction; not writing through it",
+                            p.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
 }
 
 fn render_vdd_settings_xml(resolution: DisplayResolution) -> String {
@@ -452,6 +494,40 @@ mod tests {
     #[test]
     fn default_vdd_resolution_is_valid() {
         validate(&Settings::default()).expect("default settings should be valid");
+    }
+
+    /// A normal user can swap `C:\VirtualDisplayDriver` for a junction
+    /// (the folder is user-modifiable). An elevated write must not follow
+    /// it into the junction's target.
+    #[cfg(windows)]
+    #[test]
+    fn vdd_settings_write_does_not_follow_a_junction() {
+        let root = std::env::temp_dir().join(format!("penflow-junction-{}", std::process::id()));
+        let target = root.join("protected");
+        let link = root.join("VirtualDisplayDriver");
+        std::fs::create_dir_all(&target).unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J failed");
+
+        let r = write_vdd_settings_file(&link.join("vdd_settings.xml"), &Settings::default(), true);
+        let leaked = target.join("vdd_settings.xml").exists();
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(r.is_err(), "wrote through the junction");
+        assert!(!leaked, "file appeared in the junction's target");
+
+        // A plain folder still works.
+        let plain = std::env::temp_dir().join(format!("penflow-plain-{}", std::process::id()));
+        write_vdd_settings_file(&plain.join("vdd_settings.xml"), &Settings::default(), true)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&plain);
     }
 
     #[test]
