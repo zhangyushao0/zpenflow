@@ -76,6 +76,45 @@ impl MonitorInfo {
         let output = unsafe { adapter.EnumOutputs(self.output_index_within_adapter)? };
         Ok(output)
     }
+
+    /// Find this monitor's output again by adapter LUID and device name,
+    /// through a fresh factory (one created before a display change keeps
+    /// listing the old outputs). `None` if it is no longer attached.
+    /// Output indices are not stable across hotplug; names are.
+    pub fn find_current_output(&self) -> EngineResult<Option<IDXGIOutput>> {
+        let factory = crate::d3d11::create_dxgi_factory()?;
+        let mut ai = 0;
+        loop {
+            let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(ai) } {
+                Ok(a) => a,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            ai += 1;
+            let desc = unsafe { adapter.GetDesc1()? };
+            let luid =
+                ((desc.AdapterLuid.HighPart as i64) << 32) | (desc.AdapterLuid.LowPart as i64);
+            if luid != self.adapter_luid {
+                continue;
+            }
+            let mut oi = 0;
+            loop {
+                let output = match unsafe { adapter.EnumOutputs(oi) } {
+                    Ok(o) => o,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(e.into()),
+                };
+                oi += 1;
+                let odesc = unsafe { output.GetDesc()? };
+                let name = String::from_utf16_lossy(&odesc.DeviceName);
+                if name.trim_end_matches('\0') == self.device_name
+                    && odesc.AttachedToDesktop.as_bool()
+                {
+                    return Ok(Some(output));
+                }
+            }
+        }
+    }
 }
 
 /// Enumerate every output on every adapter.

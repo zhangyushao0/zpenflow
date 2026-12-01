@@ -55,6 +55,12 @@ pub enum EngineError {
     #[error("DXGI Output Duplication access lost; reinit failed too")]
     AccessLostUnrecoverable,
 
+    /// The captured display changed under a running capture: resolution,
+    /// rotation, or it was unplugged. The encoder is sized for the old
+    /// mode, so the session has to start over to pick up the new one.
+    #[error("the display changed during the session ({0}); a new session picks up the change")]
+    DisplayChanged(String),
+
     /// `MFTEnumEx` produced HEVC encoder MFTs but none of them accepted our
     /// D3D11 device under the configured media types. Either all MFTs are
     /// vendor-mismatched (gate-1 finding) or a driver bug is in play.

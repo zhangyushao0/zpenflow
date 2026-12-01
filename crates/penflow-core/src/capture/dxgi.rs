@@ -47,8 +47,11 @@ pub struct DxgiCapturer {
     /// MUST belong to the same adapter as `ctx.adapter` — checked in `new`.
     ctx: D3d11Context,
     duplication: IDXGIOutputDuplication,
-    width: u32,
-    height: u32,
+    /// Size and rotation of the frames this duplication delivers, from
+    /// `DXGI_OUTDUPL_DESC`. On a rotated output the frames come in the
+    /// display mode's unrotated orientation, so this differs from the
+    /// desktop rectangle in `monitor`.
+    mode: DuplicationMode,
     /// True iff a frame is currently held (between `acquire` and `release`).
     /// IDXGIOutputDuplication forbids re-acquiring while one is held.
     frame_held: bool,
@@ -169,6 +172,13 @@ impl DxgiCapturer {
 
         let output = monitor.open_output(&ctx.adapter)?;
         let duplication = create_duplication(&output, &ctx)?;
+        let mode = DuplicationMode::of(&duplication);
+        if mode.rotation != 1 {
+            eprintln!(
+                "[dxgi] {} is rotated (DXGI rotation {}); capturing {}x{} frames in the mode's orientation",
+                monitor.device_name, mode.rotation, mode.width, mode.height
+            );
+        }
 
         // The "keep the display on" request is taken in `acquire_frame`, not
         // here: it belongs to the calling thread, and the engine creates the
@@ -176,8 +186,7 @@ impl DxgiCapturer {
         // and drops it on another. Taken here, Drop cleared it on the wrong
         // thread and the PC's display never slept again after a session.
         Ok(Self {
-            width: monitor.width,
-            height: monitor.height,
+            mode,
             monitor,
             ctx,
             duplication,
@@ -186,8 +195,14 @@ impl DxgiCapturer {
         })
     }
 
+    /// Size of the captured frames (the display mode's unrotated size).
     pub fn output_size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        (self.mode.width, self.mode.height)
+    }
+
+    /// Size and rotation of the captured frames.
+    pub fn mode(&self) -> DuplicationMode {
+        self.mode
     }
 
     pub fn monitor(&self) -> &MonitorInfo {
@@ -267,14 +282,31 @@ impl DxgiCapturer {
     }
 
     /// Tear down the existing duplication and create a new one against the
-    /// same output. Used after `DXGI_ERROR_ACCESS_LOST` / `_ACCESS_DENIED`.
+    /// same output. Used after `DXGI_ERROR_ACCESS_LOST` / `_ACCESS_DENIED`,
+    /// which is also what a mode change, rotation or hotplug looks like.
+    ///
+    /// The output is looked up again by device name: after a hotplug the
+    /// adapter's output indices can shift, and reopening by index used to
+    /// capture a different monitor. If the display is gone, or now has a
+    /// different size or rotation than the encoder was set up for, this
+    /// fails with `DisplayChanged` instead of streaming a black or frozen
+    /// picture.
     pub fn reinit(&mut self) -> EngineResult<()> {
         if self.frame_held {
             let _ = unsafe { self.duplication.ReleaseFrame() };
             self.frame_held = false;
         }
-        let output = self.monitor.open_output(&self.ctx.adapter)?;
+        let output = self.monitor.find_current_output()?.ok_or_else(|| {
+            EngineError::DisplayChanged(format!("{} was disconnected", self.monitor.device_name))
+        })?;
         self.duplication = create_duplication(&output, &self.ctx)?;
+        let now = DuplicationMode::of(&self.duplication);
+        if let Some(why) = self.mode.change_to(&now) {
+            return Err(EngineError::DisplayChanged(format!(
+                "{}: {why}",
+                self.monitor.device_name
+            )));
+        }
         Ok(())
     }
 }
@@ -287,6 +319,53 @@ impl Drop for DxgiCapturer {
         if self.display_required {
             let _ = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
         }
+    }
+}
+
+/// The frame size and rotation a duplication delivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DuplicationMode {
+    pub width: u32,
+    pub height: u32,
+    /// `DXGI_MODE_ROTATION` (1 = identity, 2 = 90°, 3 = 180°, 4 = 270°).
+    pub rotation: u32,
+}
+
+impl DuplicationMode {
+    fn of(dup: &IDXGIOutputDuplication) -> Self {
+        let d = unsafe { dup.GetDesc() };
+        Self {
+            width: d.ModeDesc.Width,
+            height: d.ModeDesc.Height,
+            rotation: d.Rotation.0 as u32,
+        }
+    }
+
+    /// Why `now` can't continue a stream set up for `self`, if it can't.
+    pub fn change_to(&self, now: &DuplicationMode) -> Option<String> {
+        if (self.width, self.height) != (now.width, now.height) {
+            Some(format!(
+                "resolution {}x{} -> {}x{}",
+                self.width, self.height, now.width, now.height
+            ))
+        } else if self.rotation != now.rotation {
+            Some(format!(
+                "rotation {} -> {}",
+                rotation_degrees(self.rotation),
+                rotation_degrees(now.rotation)
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+fn rotation_degrees(dxgi: u32) -> u32 {
+    match dxgi {
+        2 => 90,
+        3 => 180,
+        4 => 270,
+        _ => 0,
     }
 }
 
@@ -351,6 +430,26 @@ fn _ok_alias() -> windows::core::HRESULT {
 mod tests {
     use super::*;
     use crate::d3d11::create_dxgi_factory;
+
+    #[test]
+    fn a_new_size_or_rotation_ends_the_stream() {
+        let m = |width, height, rotation| DuplicationMode {
+            width,
+            height,
+            rotation,
+        };
+        let start = m(2880, 1800, 1);
+        assert_eq!(start.change_to(&m(2880, 1800, 1)), None);
+        assert_eq!(
+            start.change_to(&m(1920, 1200, 1)).as_deref(),
+            Some("resolution 2880x1800 -> 1920x1200")
+        );
+        // Rotating keeps the mode's size but turns the picture.
+        assert_eq!(
+            start.change_to(&m(2880, 1800, 2)).as_deref(),
+            Some("rotation 0 -> 90")
+        );
+    }
     use crate::monitors;
 
     /// The engine creates the capturer on the thread that starts it (a
