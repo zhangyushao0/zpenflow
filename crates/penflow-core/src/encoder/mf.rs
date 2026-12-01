@@ -132,7 +132,7 @@ impl MfSession {
         // 1. Pick the right MFT for our adapter + codec (gate-1 vendor-ID
         //    match plus subtype filter so we get NVIDIA's H.264 MFT vs the
         //    HEVC one based on `cfg.codec`).
-        let activate = pick_mft_for_adapter(ctx.adapter_vendor_id, cfg.codec)?;
+        let activate = pick_mft_for_adapter(ctx.adapter_vendor_id, ctx.adapter_luid, cfg.codec)?;
         let transform: IMFTransform = unsafe {
             activate
                 .ActivateObject()
@@ -601,7 +601,61 @@ unsafe impl Send for SendShutdown {}
 
 // ----------------- helpers (mirror the gate-1 probe) -----------------
 
-fn pick_mft_for_adapter(adapter_vendor_id: u32, codec: Codec) -> EngineResult<IMFActivate> {
+/// Choose the hardware encoder MFT for `codec` on the capture adapter.
+///
+/// 1. `MFTEnum2` with `MFT_ENUM_ADAPTER_LUID` = the capture adapter: only
+///    MFTs bound to that GPU. Plain `MFTEnumEx` lists hardware MFTs for the
+///    *default* adapter only, so on hybrid laptops (panel on the iGPU, the
+///    virtual display on the dGPU) it can miss the dGPU's encoder entirely
+///    and we used to fall back to an unrelated MFT (PR #46: Microsoft's
+///    DX12 AVC encoder, which then fails above ~1280x720).
+/// 2. `MFTEnumEx` (default adapter) with a vendor-ID match, then first
+///    entry: the previous behaviour, kept as the fallback.
+fn pick_mft_for_adapter(
+    adapter_vendor_id: u32,
+    adapter_luid: i64,
+    codec: Codec,
+) -> EngineResult<IMFActivate> {
+    let target_tag = format!("VEN_{:04X}", adapter_vendor_id);
+    let vendor_match = |a: &IMFActivate| {
+        read_mft_vendor_id(a).is_some_and(|v| v.eq_ignore_ascii_case(&target_tag))
+    };
+
+    match enum_hw_encoders(codec, Some(adapter_luid)) {
+        Ok(list) if !list.is_empty() => {
+            // Everything here runs on the right GPU; still prefer the
+            // adapter vendor's own MFT if several are listed.
+            let pick = list
+                .iter()
+                .find(|a| vendor_match(a))
+                .unwrap_or(&list[0])
+                .clone();
+            log_pick(&pick, codec, "adapter LUID", list.len());
+            return Ok(pick);
+        }
+        Ok(_) => eprintln!(
+            "[mf] no {codec:?} hardware encoder bound to adapter LUID 0x{adapter_luid:016x}; \
+             falling back to default-adapter enumeration"
+        ),
+        Err(e) => eprintln!(
+            "[mf] MFTEnum2 by adapter LUID failed ({e:?}); falling back to default-adapter enumeration"
+        ),
+    }
+
+    let list = enum_hw_encoders(codec, None)?;
+    let pick = list
+        .iter()
+        .find(|a| vendor_match(a))
+        .or_else(|| list.first())
+        .cloned()
+        .ok_or(EngineError::NoCompatibleEncoder)?;
+    log_pick(&pick, codec, "default adapter", list.len());
+    Ok(pick)
+}
+
+/// Hardware encoder MFTs producing `codec`. With `adapter_luid`, only those
+/// bound to that adapter (`MFTEnum2`); without, `MFTEnumEx`.
+fn enum_hw_encoders(codec: Codec, adapter_luid: Option<i64>) -> EngineResult<Vec<IMFActivate>> {
     let output_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: match codec {
@@ -609,53 +663,67 @@ fn pick_mft_for_adapter(adapter_vendor_id: u32, codec: Codec) -> EngineResult<IM
             Codec::Hevc => MFVideoFormat_HEVC,
         },
     };
+    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
     let mut activate_arr: *mut Option<IMFActivate> = ptr::null_mut();
     let mut count: u32 = 0;
     unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-            None,
-            Some(&output_info),
-            &mut activate_arr,
-            &mut count,
-        )?;
-    }
-    if count == 0 {
-        return Err(EngineError::NoCompatibleEncoder);
-    }
-    let raw = unsafe { std::slice::from_raw_parts_mut(activate_arr, count as usize) };
-    let mut activates: Vec<IMFActivate> = Vec::with_capacity(count as usize);
-    for slot in raw.iter_mut() {
-        if let Some(a) = slot.take() {
-            activates.push(a);
+        match adapter_luid {
+            Some(luid) => {
+                let mut attrs: Option<IMFAttributes> = None;
+                MFCreateAttributes(&mut attrs, 1)?;
+                let attrs = attrs.ok_or(EngineError::NotInitialized)?;
+                // LUID { LowPart: u32, HighPart: i32 }, little-endian.
+                attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, &(luid as u64).to_le_bytes())?;
+                MFTEnum2(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    None,
+                    Some(&output_info),
+                    &attrs,
+                    &mut activate_arr,
+                    &mut count,
+                )?;
+            }
+            None => MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                flags,
+                None,
+                Some(&output_info),
+                &mut activate_arr,
+                &mut count,
+            )?,
         }
     }
-    unsafe { CoTaskMemFree(Some(activate_arr as *const _)) };
-
-    let target_tag = format!("VEN_{:04X}", adapter_vendor_id);
-    for a in &activates {
-        if let Some(v) = read_mft_vendor_id(a) {
-            if v.eq_ignore_ascii_case(&target_tag) {
-                return Ok(a.clone());
+    let mut out = Vec::with_capacity(count as usize);
+    if !activate_arr.is_null() {
+        let raw = unsafe { std::slice::from_raw_parts_mut(activate_arr, count as usize) };
+        for slot in raw.iter_mut() {
+            if let Some(a) = slot.take() {
+                out.push(a);
             }
         }
+        unsafe { CoTaskMemFree(Some(activate_arr as *const _)) };
     }
-    // Fallback: take the first MFT and let the live-probe at SetOutputType
-    // surface the failure if it's wrong-vendor.
-    activates
-        .into_iter()
-        .next()
-        .ok_or(EngineError::NoCompatibleEncoder)
+    Ok(out)
+}
+
+fn log_pick(a: &IMFActivate, codec: Codec, via: &str, candidates: usize) {
+    eprintln!(
+        "[mf] {codec:?} encoder: \"{}\" ({}) via {via}, {candidates} candidate(s)",
+        read_mft_string(a, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "?".into()),
+        read_mft_vendor_id(a).unwrap_or_else(|| "no vendor id".into()),
+    );
 }
 
 fn read_mft_vendor_id(activate: &IMFActivate) -> Option<String> {
+    read_mft_string(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+}
+
+fn read_mft_string(activate: &IMFActivate, key: &GUID) -> Option<String> {
     let mut p: PWSTR = PWSTR(ptr::null_mut());
     let mut len: u32 = 0;
     unsafe {
-        activate
-            .GetAllocatedString(&MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, &mut p, &mut len)
-            .ok()?;
+        activate.GetAllocatedString(key, &mut p, &mut len).ok()?;
     }
     if p.0.is_null() {
         return None;
@@ -1082,6 +1150,43 @@ mod tests {
                 .submit_frame(conv.output_texture(), 0, true)
                 .unwrap_or_else(|e| panic!("session #{i}: submit failed: {e:?}"));
             drop(session);
+        }
+    }
+
+    /// On the GPU that owns the desktop, enumerating by its LUID must find a
+    /// hardware encoder for both codecs from that GPU's vendor (the path a
+    /// hybrid laptop needs, PR #46), and the software "Microsoft Basic
+    /// Render Driver" adapter must have none, proving the LUID filter is
+    /// actually applied.
+    #[test]
+    #[ignore = "requires a GPU with hardware encoders; GitHub windows-latest VM has no GPU"]
+    fn enumerates_encoders_by_adapter_luid() {
+        ensure_mf_started().expect("mf");
+        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let tag = format!("VEN_{:04X}", ctx.adapter_vendor_id);
+        for codec in [Codec::H264, Codec::Hevc] {
+            let on_gpu = enum_hw_encoders(codec, Some(ctx.adapter_luid)).expect("MFTEnum2");
+            assert!(
+                on_gpu
+                    .iter()
+                    .any(|a| read_mft_vendor_id(a).is_some_and(|v| v.eq_ignore_ascii_case(&tag))),
+                "{codec:?}: no {tag} encoder bound to the high-perf adapter ({} listed)",
+                on_gpu.len()
+            );
+        }
+        let factory = crate::d3d11::create_dxgi_factory().expect("factory");
+        let warp = (0..)
+            .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+            .filter_map(|a| unsafe { a.GetDesc1() }.ok())
+            .find(|d| d.VendorId == 0x1414);
+        if let Some(d) = warp {
+            let luid = ((d.AdapterLuid.HighPart as i64) << 32) | (d.AdapterLuid.LowPart as i64);
+            let none = enum_hw_encoders(Codec::Hevc, Some(luid)).unwrap_or_default();
+            assert!(
+                none.is_empty(),
+                "software adapter reported {} hardware encoders",
+                none.len()
+            );
         }
     }
 
