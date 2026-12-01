@@ -132,6 +132,9 @@ pub struct Pipeline {
     stop: Arc<AtomicBool>,
     idr_request: Arc<AtomicBool>,
     keepalive_uses: Arc<AtomicU64>,
+    /// Why the capture/encode thread stopped on its own (it never stops on
+    /// its own unless something failed). Set before the queue is closed.
+    failure: Arc<std::sync::Mutex<Option<String>>>,
     handle: Option<JoinHandle<EngineResult<()>>>,
 }
 
@@ -212,9 +215,12 @@ impl Pipeline {
         };
 
         let q = Arc::clone(&queue);
+        let q_close = Arc::clone(&queue);
         let s = Arc::clone(&stop);
         let idr = Arc::clone(&idr_request);
         let ka = Arc::clone(&keepalive_uses);
+        let failure = Arc::new(std::sync::Mutex::new(None));
+        let fail = Arc::clone(&failure);
         let handle = thread::Builder::new()
             .name("penflow-encode".into())
             .spawn(move || {
@@ -249,7 +255,17 @@ impl Pipeline {
                     start_instant: pts_epoch,
                     last_dda_format: None,
                 };
-                state.run()
+                let result = state.run();
+                // Whatever the reason, nothing will be pushed any more:
+                // record why (if it failed) and close the queue so the
+                // consumer wakes up instead of waiting on a dead producer.
+                if let Err(e) = &result {
+                    eprintln!("[pipeline] capture/encode thread stopped: {e}");
+                    *fail.lock().unwrap() = Some(e.to_string());
+                }
+                drop(state);
+                q_close.close();
+                result
             })
             .map_err(|_| EngineError::NotInitialized)?;
 
@@ -258,12 +274,18 @@ impl Pipeline {
             stop,
             idr_request,
             keepalive_uses,
+            failure,
             handle: Some(handle),
         })
     }
 
     pub fn packet_queue(&self) -> Arc<PacketQueue<EncodedPacket>> {
         Arc::clone(&self.queue)
+    }
+
+    /// Why the capture/encode thread stopped by itself, if it did.
+    pub fn failure(&self) -> Option<String> {
+        self.failure.lock().unwrap().clone()
     }
 
     /// Request an IDR on the next encoded frame. Idempotent within a single
