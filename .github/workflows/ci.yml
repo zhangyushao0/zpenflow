@@ -43,6 +43,13 @@ jobs:
       - name: cargo fmt --all -- --check
         run: cargo fmt --all -- --check
 
+      - name: Version numbers agree
+        # Cargo.toml, tauri.conf.json, package(-lock).json and build.gradle
+        # all carry the release version; tools/release/Set-Version.ps1
+        # sets them together, this keeps hand edits from drifting.
+        shell: pwsh
+        run: ./tools/release/Set-Version.ps1 -Check
+
       - name: Stage Virtual Display Driver + devcon
         # penflow-gui's tauri.conf.json declares vdd/* as bundle resources;
         # Tauri's build.rs validates each resource path exists, even for a
