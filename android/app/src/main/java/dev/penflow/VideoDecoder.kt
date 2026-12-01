@@ -77,6 +77,13 @@ class VideoDecoder(
      *  `queueInputBuffer`'s presentationTimeUs, so the caller can match it
      *  against its own pending-sample map without any FIFO assumption. */
     private val onDecoded: (framePtsNs: Long, decodedNs: Long) -> Unit = { _, _ -> },
+    /** A frame was dropped (backlog overflow, or too big for the input
+     *  buffer): ask the PC for a keyframe. Called from any thread. */
+    private val onNeedKeyframe: () -> Unit = {},
+    /** The codec failed. The decoder is unusable; the caller should end
+     *  the session (reconnecting builds a fresh decoder, and a new
+     *  session starts with a keyframe). Called on the codec thread. */
+    private val onFatal: (reason: String) -> Unit = {},
 ) {
 
     private val mime: String = mimeFor(codecId)
@@ -111,11 +118,23 @@ class VideoDecoder(
     // MediaCodec sees a stable, unique presentationTimeUs per frame and the
     // network thread can match outputs back without FIFO assumptions.
     private val lock = Any()
-    private val pendingData = ArrayDeque<Pair<Long, ByteArray>>()
+    private val pending = DecoderInputQueue()
     private val parkedIndices = ArrayDeque<Int>()
-    private val pendingKeyframeFlags = HashMap<Long, Boolean>()
 
+    /** Configure and start the codec. On failure the codec and its thread
+     *  are released before the exception propagates: hardware decoder
+     *  instances are limited, and a leaked one per failed attempt can
+     *  leave later sessions without a decoder. */
     fun start() {
+        try {
+            startCodec()
+        } catch (t: Throwable) {
+            stop()
+            throw t
+        }
+    }
+
+    private fun startCodec() {
         // codec.name reflects the actual decoder we got from
         // createDecoderByType — known before configure() so we can
         // branch the format flags correctly.
@@ -127,6 +146,13 @@ class VideoDecoder(
             setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            // Input buffer size. Left to the codec, it can be smaller than
+            // an IDR frame of a detailed desktop at high bitrate; the copy
+            // into the buffer then threw on the codec thread and took the
+            // app down. One byte per pixel is far above any real access
+            // unit at our bitrates; oversized frames are still handled in
+            // feedBuffer.
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, 2 * 1024 * 1024))
 
             // Colour metadata. The PC encoder writes BT.709 full-range NV12
             // (capture is sRGB scan-out, ColorConverter targets
@@ -176,16 +202,14 @@ class VideoDecoder(
 
         codec.setCallback(object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
-                val pair: Pair<Long, ByteArray>? = synchronized(lock) {
-                    if (pendingData.isNotEmpty()) {
-                        pendingData.removeFirst()
-                    } else {
+                val frame = synchronized(lock) {
+                    pending.poll() ?: run {
                         parkedIndices.addLast(index)
                         null
                     }
                 }
-                if (pair != null) {
-                    feedBuffer(c, index, pair.first, pair.second)
+                if (frame != null) {
+                    feedBuffer(c, index, frame)
                 }
             }
 
@@ -205,12 +229,14 @@ class VideoDecoder(
             }
 
             override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
-                Log.e(
-                    TAG,
-                    "decoder error: code=${e.errorCode} diagnostic=${e.diagnosticInfo} " +
-                        "recoverable=${e.isRecoverable} transient=${e.isTransient}",
-                    e
-                )
+                val what = "decoder error: code=${e.errorCode} diagnostic=${e.diagnosticInfo} " +
+                    "recoverable=${e.isRecoverable} transient=${e.isTransient}"
+                Log.e(TAG, what, e)
+                // Previously only logged: the codec stopped producing
+                // frames, the picture froze, and input piled up. A fresh
+                // session (new codec, starts on a keyframe) is the one
+                // recovery that works for every kind of codec error.
+                onFatal(what)
             }
 
             override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
@@ -267,32 +293,40 @@ class VideoDecoder(
      *  IDR access units carry MediaCodec's BUFFER_FLAG_KEY_FRAME, hinting
      *  to the codec that it can drop any cached reference state and re-anchor. */
     fun feed(framePtsNs: Long, coded: ByteArray, isKeyframe: Boolean = false) {
-        val parkedIndex: Int? = synchronized(lock) {
-            // Stash the keyframe flag with the queued data so the codec
-            // callback applies it correctly when the buffer becomes
-            // available later.
-            pendingKeyframeFlags[framePtsNs] = isKeyframe
+        var requestKeyframe = false
+        var toFeed: Pair<Int, DecoderInputQueue.Frame>? = null
+        synchronized(lock) {
+            // Every frame goes through the queue, so its rules (drop while
+            // waiting for a keyframe) apply even when a buffer is free.
+            val offer = pending.offer(DecoderInputQueue.Frame(framePtsNs, coded, isKeyframe))
+            if (offer == DecoderInputQueue.Offer.DROPPED_REQUEST_KEYFRAME) {
+                Log.w(TAG, "decoder backlog full; dropping frames until a keyframe")
+                requestKeyframe = true
+            }
             if (parkedIndices.isNotEmpty()) {
-                parkedIndices.removeFirst()
-            } else {
-                pendingData.addLast(framePtsNs to coded)
-                null
+                pending.poll()?.let { toFeed = parkedIndices.removeFirst() to it }
             }
         }
-        if (parkedIndex != null) {
-            feedBuffer(codec, parkedIndex, framePtsNs, coded)
-        }
+        if (requestKeyframe) onNeedKeyframe()
+        toFeed?.let { (index, frame) -> feedBuffer(codec, index, frame) }
     }
 
-    private fun feedBuffer(c: MediaCodec, index: Int, framePtsNs: Long, data: ByteArray) {
+    private fun feedBuffer(c: MediaCodec, index: Int, frame: DecoderInputQueue.Frame) {
         val buf = c.getInputBuffer(index) ?: return
         buf.clear()
-        buf.put(data)
-        val isKey = synchronized(lock) {
-            pendingKeyframeFlags.remove(framePtsNs) ?: false
+        if (frame.data.size > buf.capacity()) {
+            // Used to throw BufferOverflowException on the codec thread,
+            // which killed the app. Hand the buffer back empty, drop the
+            // frame, and resynchronise on a keyframe.
+            Log.w(TAG, "frame of ${frame.data.size} bytes exceeds input buffer (${buf.capacity()}); dropped")
+            c.queueInputBuffer(index, 0, 0, frame.ptsNs / 1000, 0)
+            val request = synchronized(lock) { pending.needKeyframe() }
+            if (request) onNeedKeyframe()
+            return
         }
-        val flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-        c.queueInputBuffer(index, 0, data.size, framePtsNs / 1000, flags)
+        buf.put(frame.data)
+        val flags = if (frame.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+        c.queueInputBuffer(index, 0, frame.data.size, frame.ptsNs / 1000, flags)
     }
 
     fun stop() {
@@ -300,7 +334,10 @@ class VideoDecoder(
             codec.stop()
         } catch (_: IllegalStateException) {
         }
-        codec.release()
+        try {
+            codec.release()
+        } catch (_: Throwable) {
+        }
         codecThread.quitSafely()
     }
 
