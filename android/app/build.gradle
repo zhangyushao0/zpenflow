@@ -15,13 +15,33 @@ android {
         versionName '0.1.4'
     }
 
+    // Release signing key, from the environment (the release workflow sets
+    // these from repository secrets). Every published APK must be signed
+    // with the same key, or Android refuses to install it over the
+    // previous version (INSTALL_FAILED_UPDATE_INCOMPATIBLE). Without the
+    // variables, release builds stay unsigned and local builds are as
+    // before.
+    def releaseKeystore = System.getenv('PENFLOW_KEYSTORE_FILE')
+    signingConfigs {
+        release {
+            if (releaseKeystore) {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv('PENFLOW_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('PENFLOW_KEY_ALIAS')
+                keyPassword System.getenv('PENFLOW_KEY_PASSWORD')
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
+            if (releaseKeystore) {
+                signingConfig signingConfigs.release
+            }
         }
         // Local test builds: installs next to the user's app (different
-        // application id) instead of replacing it. Not `debug`, because the
-        // release workflow currently ships the debug APK.
+        // application id) instead of replacing it.
         dev {
             initWith debug
             applicationIdSuffix '.dev'
