@@ -41,6 +41,7 @@ async fn start(
         input_trace: trace,
         disable_touch: false,
         bind: "127.0.0.1:0".into(),
+        video: None,
     })
     .await
     .expect("start headless session");

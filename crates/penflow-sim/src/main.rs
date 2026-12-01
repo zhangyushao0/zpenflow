@@ -32,7 +32,7 @@ use penflow_sim::{describe, profile, replay, script, still_held, trace};
 fn usage() -> ! {
     eprintln!(
         "usage:\n  penflow-sim replay <trace.jsonl> [--synthetic] [--no-touch] [--client-version N] [--bind SLOT=SPEC]...\n  \
-         penflow-sim serve [--port N] [--live] [--synthetic] [--trace out.jsonl] [--bind SLOT=SPEC]...\n  \
+         penflow-sim serve [--port N] [--listen ADDR] [--live] [--synthetic] [--trace out.jsonl] [--bind SLOT=SPEC]...\n               [--video [--codec hevc|h264] [--fps N] [--bitrate BPS]]\n  \
          penflow-sim drive <host:port> <script.json|trace.jsonl> [--realtime] [--max-gap-ms N] [--client-version N]"
     );
     std::process::exit(2)
@@ -50,6 +50,10 @@ struct Args {
     client_version: u8,
     /// `--realtime` playback shortens silences longer than this.
     max_gap: Option<Duration>,
+    /// `serve --video`: stream the target monitor instead of screen-off.
+    video: Option<headless::VideoOptions>,
+    /// `serve --listen ADDR`: address to listen on (default 127.0.0.1).
+    listen: String,
 }
 
 /// Default for `--max-gap-ms` (0 = keep every silence as recorded).
@@ -67,6 +71,8 @@ fn parse_args(raw: &[String]) -> Args {
         trace: None,
         client_version: penflow_protocol::CLIENT_PROTOCOL_REAL_LEAVE,
         max_gap: Some(Duration::from_millis(DEFAULT_MAX_GAP_MS)),
+        video: None,
+        listen: "127.0.0.1".to_string(),
     };
     let mut it = raw.iter();
     while let Some(s) = it.next() {
@@ -83,6 +89,42 @@ fn parse_args(raw: &[String]) -> Args {
                     .unwrap_or_else(|| usage())
             }
             "--trace" => a.trace = Some(it.next().unwrap_or_else(|| usage()).into()),
+            "--video" => {
+                a.video = Some(headless::VideoOptions {
+                    codec: penflow_core::encoder::Codec::Hevc,
+                    fps: 60,
+                    bitrate_bps: 40_000_000,
+                })
+            }
+            "--codec" => {
+                let c = match it.next().map(|s| s.as_str()) {
+                    Some("hevc") => penflow_core::encoder::Codec::Hevc,
+                    Some("h264") => penflow_core::encoder::Codec::H264,
+                    _ => usage(),
+                };
+                if let Some(v) = a.video.as_mut() {
+                    v.codec = c;
+                }
+            }
+            "--fps" => {
+                let f = it
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or_else(|| usage());
+                if let Some(v) = a.video.as_mut() {
+                    v.fps = f;
+                }
+            }
+            "--bitrate" => {
+                let b = it
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or_else(|| usage());
+                if let Some(v) = a.video.as_mut() {
+                    v.bitrate_bps = b;
+                }
+            }
+            "--listen" => a.listen = it.next().cloned().unwrap_or_else(|| usage()),
             "--max-gap-ms" => {
                 let ms: u64 = it
                     .next()
@@ -207,7 +249,8 @@ async fn cmd_serve(a: &Args, prof: penflow_core::inject::binding::PenButtonProfi
             injector: injector.clone(),
             input_trace: a.trace.clone(),
             disable_touch: a.no_touch,
-            bind: format!("127.0.0.1:{}", a.port),
+            bind: format!("{}:{}", a.listen, a.port),
+            video: a.video,
         })
         .await
         {
