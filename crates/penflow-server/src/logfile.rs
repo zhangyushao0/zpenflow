@@ -52,7 +52,11 @@ pub fn open(dir: &Path, keep: usize, header: &str) -> io::Result<(File, PathBuf)
     fs::create_dir_all(dir)?;
     rotate(dir, keep)?;
     let path = dir.join(LOG_NAME);
-    let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)?;
     writeln!(f, "{header}")?;
     Ok((f, path))
 }
@@ -123,7 +127,11 @@ mod tests {
         }
         let d = tmpdir("redirect");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "logfile::tests::eprintln_lands_in_the_log_file", "--nocapture"])
+            .args([
+                "--exact",
+                "logfile::tests::eprintln_lands_in_the_log_file",
+                "--nocapture",
+            ])
             .env("PENFLOW_LOGTEST_CHILD", &d)
             .status()
             .unwrap();
