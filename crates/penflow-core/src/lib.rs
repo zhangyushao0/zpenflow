@@ -72,6 +72,14 @@ use crate::pipeline::{Pipeline, PipelineConfig};
 #[cfg(windows)]
 pub struct Engine {
     monitor: MonitorInfo,
+    /// Size of the encoded frames. Equals the monitor's desktop size,
+    /// except on a display rotated by 90 / 270 degrees: frames come in the
+    /// display mode's unrotated orientation.
+    frame_size: (u32, u32),
+    /// `DXGI_MODE_ROTATION` of the frames relative to the desktop (1 =
+    /// upright). Not always the output's rotation: some drivers (e.g.
+    /// the IddCx virtual display) deliver rotated desktops upright.
+    frame_rotation: u32,
     pipeline: Option<Pipeline>,
 }
 
@@ -158,6 +166,24 @@ impl Engine {
     /// The monitor that was selected for capture.
     pub fn monitor(&self) -> &MonitorInfo {
         &self.monitor
+    }
+
+    /// Width and height of the encoded video.
+    pub fn frame_size(&self) -> (u32, u32) {
+        self.frame_size
+    }
+
+    /// How the encoded video is rotated relative to the desktop, in
+    /// degrees (0, 90, 180, 270). The tablet shows the video as is, so
+    /// pen coordinates must be rotated by this, not by the output's
+    /// rotation.
+    pub fn frame_rotation_degrees(&self) -> u32 {
+        match self.frame_rotation {
+            2 => 90,
+            3 => 180,
+            4 => 270,
+            _ => 0,
+        }
     }
 
     /// Stop the pipeline and join its thread. Ignores already-stopped state.
@@ -250,9 +276,7 @@ impl EngineBuilder {
         let adapter = monitor.open_adapter(&factory)?;
         let ctx = D3d11Context::create_on_adapter(adapter)?;
 
-        let width = monitor.width;
-        let height = monitor.height;
-        if width == 0 || height == 0 {
+        if monitor.width == 0 || monitor.height == 0 {
             return Err(EngineError::AdapterHasNoOutputs {
                 name: monitor.adapter_name.clone(),
                 luid: monitor.adapter_luid,
@@ -266,6 +290,12 @@ impl EngineBuilder {
         // preserving one underlying ID3D11Device.
         let capturer_ctx = ctx.clone();
         let capturer = DxgiCapturer::new(capturer_ctx, monitor.clone())?;
+        // Size everything by the frames DDA really delivers. On a rotated
+        // display those are in the mode's unrotated orientation, not the
+        // desktop rectangle's; sizing by the desktop rectangle made every
+        // CopyResource a silent no-op, i.e. a black stream.
+        let frame_mode = capturer.mode();
+        let (width, height) = (frame_mode.width, frame_mode.height);
         let converter = ColorConverter::new(&ctx, width, height, self.fps)?;
 
         let backend = MfBackend::new()?;
@@ -315,6 +345,8 @@ impl EngineBuilder {
 
         Ok(Engine {
             monitor,
+            frame_size: (width, height),
+            frame_rotation: frame_mode.rotation,
             pipeline: Some(pipeline),
         })
     }

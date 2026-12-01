@@ -606,14 +606,11 @@ impl Session {
             .lock()
             .await
             .set_pen_profile(self.cfg.pen_profile.clone());
-        // Map DXGI rotation enum (1=identity, 2=90°, 3=180°, 4=270°) to
-        // degrees for the AffineTransform.
-        let rotation_deg: u32 = match engine.monitor().rotation {
-            2 => 90,
-            3 => 180,
-            4 => 270,
-            _ => 0,
-        };
+        // The tablet shows the video as captured, so pen coordinates turn
+        // with the video's rotation. That is not always the output's
+        // rotation: the virtual display driver delivers a rotated desktop
+        // upright, and rotating the pen then put it 90 degrees off.
+        let rotation_deg = engine.frame_rotation_degrees();
         let coords = AffineTransform::from_normalized_to_rect(
             engine.monitor().desktop_coords.0,
             engine.monitor().desktop_coords.1,
@@ -645,10 +642,13 @@ impl Session {
         }
 
         // 6. Send HELLO_PC + VIDEO_CONFIG + the first VIDEO_FRAME.
+        // The video's size, which on a rotated display is the mode's
+        // unrotated size, not the desktop rectangle.
+        let (video_w, video_h) = engine.frame_size();
         let hello_pc = HelloPc {
             protocol_version: 0,
-            width: engine.monitor().width.min(u16::MAX as u32) as u16,
-            height: engine.monitor().height.min(u16::MAX as u32) as u16,
+            width: video_w.min(u16::MAX as u32) as u16,
+            height: video_h.min(u16::MAX as u32) as u16,
             codec: codec_wire_id,
             bitrate_bps: self.cfg.bitrate_bps,
             fps: self.cfg.fps.min(255) as u8,
