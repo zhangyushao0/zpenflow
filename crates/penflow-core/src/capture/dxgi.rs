@@ -170,14 +170,11 @@ impl DxgiCapturer {
         let output = monitor.open_output(&ctx.adapter)?;
         let duplication = create_duplication(&output, &ctx)?;
 
-        // Sunshine display_base.cpp:239 — without ES_DISPLAY_REQUIRED, an idle
-        // desktop sleeps the monitor → AcquireNextFrame returns ACCESS_LOST →
-        // reinit wakes the monitor → infinite cycle. Set per-thread for the
-        // capturer's lifetime; clear in Drop. SetThreadExecutionState returns
-        // 0 on failure (NOT a HRESULT).
-        let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
-        let display_required = prev.0 != 0;
-
+        // The "keep the display on" request is taken in `acquire_frame`, not
+        // here: it belongs to the calling thread, and the engine creates the
+        // capturer on one thread (a long-lived tokio worker) but captures
+        // and drops it on another. Taken here, Drop cleared it on the wrong
+        // thread and the PC's display never slept again after a session.
         Ok(Self {
             width: monitor.width,
             height: monitor.height,
@@ -185,7 +182,7 @@ impl DxgiCapturer {
             ctx,
             duplication,
             frame_held: false,
-            display_required,
+            display_required: false,
         })
     }
 
@@ -209,6 +206,16 @@ impl DxgiCapturer {
     ///     typically falls back to keepalive frame.
     ///   - `Err(EngineError::Win32)` — fatal HRESULT after recovery attempt.
     pub fn acquire_frame(&mut self, timeout: Duration) -> EngineResult<Option<AcquiredFrame<'_>>> {
+        // Sunshine display_base.cpp:239 — without ES_DISPLAY_REQUIRED, an idle
+        // desktop sleeps the monitor → AcquireNextFrame returns ACCESS_LOST →
+        // reinit wakes the monitor → infinite cycle. The request is per
+        // thread: take it on the thread that captures (and later drops the
+        // capturer, which clears it in Drop). SetThreadExecutionState
+        // returns 0 on failure (not an HRESULT).
+        if !self.display_required {
+            let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
+            self.display_required = prev.0 != 0;
+        }
         if self.frame_held {
             // Defensive: previous AcquiredFrame must have been dropped. If we
             // ever see this, fix the caller — DDA refuses re-acquire otherwise.
@@ -345,6 +352,46 @@ mod tests {
     use super::*;
     use crate::d3d11::create_dxgi_factory;
     use crate::monitors;
+
+    /// The engine creates the capturer on the thread that starts it (a
+    /// tokio worker, which lives as long as the app) and then moves it to
+    /// the capture thread, which acquires frames and drops it. The
+    /// "keep the display on" request must not stay behind on the creating
+    /// thread, or the PC's display never sleeps again after a session.
+    #[test]
+    #[ignore = "requires real D3D11 hardware (DXGI Desktop Duplication); GitHub windows-latest VM has no GPU"]
+    fn display_request_does_not_outlive_the_capturer() {
+        let _g = crate::test_lock::DDA_LOCK.lock().unwrap();
+        let factory = create_dxgi_factory().expect("factory");
+        let mons = monitors::enumerate(&factory).expect("enumerate");
+        let mon = mons
+            .iter()
+            .find(|m| m.attached_to_desktop && !m.adapter_is_software)
+            .expect("at least one attached non-software output")
+            .clone();
+        let adapter = mon.open_adapter(&factory).expect("open adapter");
+        let ctx = D3d11Context::create_on_adapter(adapter).expect("d3d11 ctx");
+        let cap = DxgiCapturer::new(ctx, mon).expect("capturer");
+        std::thread::spawn(move || {
+            let mut cap = cap;
+            for _ in 0..3 {
+                if cap.acquire_frame(Duration::from_millis(100)).is_ok() {
+                    break;
+                }
+            }
+            drop(cap);
+        })
+        .join()
+        .unwrap();
+        // Returns this thread's previous state (and clears it).
+        let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        assert_eq!(
+            prev.0 & ES_DISPLAY_REQUIRED.0,
+            0,
+            "the creating thread still holds ES_DISPLAY_REQUIRED (state {:#x})",
+            prev.0
+        );
+    }
 
     /// End-to-end: open the first attached output and grab one frame. The
     /// timeout is generous (500 ms); CI runs may legitimately have a static
