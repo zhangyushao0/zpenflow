@@ -505,6 +505,13 @@ impl Drop for MfSession {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            // Async MFTs must be shut down explicitly (MSDN, "Asynchronous
+            // MFTs": the client calls IMFShutdown::Shutdown when done) so
+            // the MFT releases its event queue, worker threads and its
+            // reference to the D3D device manager.
+            if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
         }
     }
 }
@@ -843,6 +850,38 @@ mod tests {
         }
         assert!(packets >= 1, "{codec:?}: encoder produced zero packets");
         assert!(got_idr, "{codec:?}: no keyframe seen across 30 inputs");
+    }
+
+    /// Sessions must release their hardware encoder when dropped. Consumer
+    /// NVIDIA GPUs allow only a handful of concurrent NVENC sessions, so a
+    /// leak shows up as `make_session` / the first `submit_frame` failing
+    /// after a few iterations (one Penflow session = one encoder session;
+    /// a leak breaks long-running users after enough reconnects).
+    #[test]
+    #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
+    fn dropped_sessions_release_the_encoder() {
+        let backend = MfBackend::new().expect("MfBackend");
+        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let cfg = SessionConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_bps: 5_000_000,
+            codec: Codec::Hevc,
+            input_format: PixelFormat::Nv12,
+        };
+        let conv = ColorConverter::new(&ctx, cfg.width, cfg.height, cfg.fps).expect("conv");
+        let bgra = create_bgra_keepalive_texture(&ctx.device, cfg.width, cfg.height).expect("bgra");
+        for i in 0..40 {
+            let mut session = backend
+                .make_session(&ctx, cfg)
+                .unwrap_or_else(|e| panic!("session #{i}: make_session failed: {e:?}"));
+            conv.convert(&bgra).expect("convert");
+            session
+                .submit_frame(conv.output_texture(), 0, true)
+                .unwrap_or_else(|e| panic!("session #{i}: submit failed: {e:?}"));
+            drop(session);
+        }
     }
 
     /// End-to-end smoke: build an MfBackend session and submit a few black
