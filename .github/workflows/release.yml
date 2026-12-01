@@ -157,30 +157,46 @@ jobs:
           restore-keys: ${{ runner.os }}-gradle-
 
       - name: Build APK
-        # We ship the debug-signed APK rather than release: there is no
-        # production signing keystore for Penflow yet, and an unsigned
-        # release APK can't be installed via `adb install` on Android 14+
-        # (INSTALL_PARSE_FAILED_NO_CERTIFICATES). Debug builds install
-        # fine — they're signed by the universal Android debug keystore.
-        # With `minifyEnabled false` in app/build.gradle, debug and
-        # release APKs are otherwise byte-for-byte equivalent for our
-        # workload, so the practical difference is just the signature.
-        # When a real signing keystore + GitHub secrets exist, switch
-        # this step to assembleRelease + a signing config.
+        # Releases must be signed with one fixed key: Android only installs
+        # an update over an app signed with the same certificate. Until
+        # v0.1.4 the job shipped the debug build, signed with a debug key
+        # the runner generated fresh each time, so every release had a
+        # different certificate and users had to uninstall to upgrade.
+        #
+        # With the ANDROID_KEYSTORE_* secrets set, build the release APK
+        # signed with that key. Without them (forks), fall back to the
+        # debug build and say so: it installs, but can't update a signed
+        # install.
         #
         # The chmod is defensive — gradlew should already have +x in git
         # via `git update-index --chmod=+x`, but if a future contributor
         # commits from Windows without core.fileMode set, this keeps the
         # job working.
+        id: build
         working-directory: android
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PENFLOW_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          PENFLOW_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          PENFLOW_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug --console=plain
+          if [ -n "$KEYSTORE_B64" ]; then
+            export PENFLOW_KEYSTORE_FILE="$RUNNER_TEMP/penflow-release.jks"
+            echo "$KEYSTORE_B64" | base64 -d > "$PENFLOW_KEYSTORE_FILE"
+            ./gradlew assembleRelease --console=plain
+            rm -f "$PENFLOW_KEYSTORE_FILE"
+            echo "src=android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ANDROID_KEYSTORE_* secrets not set; shipping a debug-signed APK that cannot update a signed install"
+            ./gradlew assembleDebug --console=plain
+            echo "src=android/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Locate APK
         id: apk
         run: |
-          src="android/app/build/outputs/apk/debug/app-debug.apk"
+          src="${{ steps.build.outputs.src }}"
           test -f "$src" || { echo "APK not found at $src"; exit 1; }
           # Rename so the download filename communicates the version.
           # We drop the "-debug" suffix on the public-facing artefact
