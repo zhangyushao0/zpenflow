@@ -84,6 +84,8 @@ pub struct MfSession {
     transform: IMFTransform,
     codec_api: ICodecAPI,
     event_gen: IMFMediaEventGenerator,
+    /// Shuts the MFT down if a blocking event wait hangs (see `stall`).
+    stall: super::stall::StallWatch,
     /// Held so the device manager outlives the MFT.
     _dev_mgr: IMFDXGIDeviceManager,
     /// Filled with VPS+SPS+PPS bytes when we observe the first IDR.
@@ -232,6 +234,13 @@ impl MfSession {
         }
 
         let event_gen: IMFMediaEventGenerator = transform.cast()?;
+        let shutdown = transform.cast::<IMFShutdown>().ok().map(SendShutdown);
+        let stall = super::stall::StallWatch::spawn(STALL_LIMIT, move || {
+            if let Some(s) = shutdown {
+                // Makes the blocked GetEvent return (MF_E_SHUTDOWN).
+                let _ = unsafe { s.0.Shutdown() };
+            }
+        });
         Ok(Self {
             cfg,
             transform,
@@ -242,6 +251,7 @@ impl MfSession {
             output_queue: VecDeque::new(),
             pending_input_meta: VecDeque::new(),
             have_need_input_credit: false,
+            stall,
         })
     }
 
@@ -251,7 +261,17 @@ impl MfSession {
     /// to call `ProcessInput`.
     fn wait_for_need_input(&mut self) -> EngineResult<()> {
         loop {
-            let event = unsafe { self.event_gen.GetEvent(MF_EVENT_FLAG_NONE)? };
+            self.stall.enter();
+            let got = unsafe { self.event_gen.GetEvent(MF_EVENT_FLAG_NONE) };
+            self.stall.exit();
+            let event = match got {
+                Ok(e) => e,
+                Err(_) if self.stall.fired() => {
+                    return Err(EngineError::EncoderStalled(STALL_LIMIT))
+                }
+                Err(e) => return Err(e.into()),
+            };
+            check_event_status(&event)?;
             let etype = unsafe { event.GetType()? };
             if etype == METransformNeedInput.0 as u32 {
                 return Ok(());
@@ -275,6 +295,7 @@ impl MfSession {
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
                 Err(e) => return Err(EngineError::Win32(e)),
             };
+            check_event_status(&event)?;
             let etype = unsafe { event.GetType()? };
             if etype == METransformHaveOutput.0 as u32 {
                 if let Some(pkt) = self.collect_output_packet()? {
@@ -515,6 +536,28 @@ impl Drop for MfSession {
         }
     }
 }
+
+/// Longest a single blocking encoder event wait may take before the MFT is
+/// shut down and the session ends with `EncoderStalled`.
+const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// An MFT reports failures as events with a failing status (`MEError`,
+/// or any event whose status is an error); they used to be ignored.
+fn check_event_status(event: &IMFMediaEvent) -> EngineResult<()> {
+    let status = unsafe { event.GetStatus()? };
+    if status.is_err() {
+        let etype = unsafe { event.GetType() }.unwrap_or(0);
+        eprintln!("[mf] encoder reported error event {etype}: {status:?}");
+        return Err(windows::core::Error::from(status).into());
+    }
+    Ok(())
+}
+
+/// `IMFShutdown` handle moved to the watchdog thread. Async MFTs are
+/// free-threaded (they must accept calls from any thread).
+struct SendShutdown(IMFShutdown);
+// SAFETY: see above; only `Shutdown` is called through it.
+unsafe impl Send for SendShutdown {}
 
 // ----------------- helpers (mirror the gate-1 probe) -----------------
 
@@ -850,6 +893,49 @@ mod tests {
         }
         assert!(packets >= 1, "{codec:?}: encoder produced zero packets");
         assert!(got_idr, "{codec:?}: no keyframe seen across 30 inputs");
+    }
+
+    /// The stall watchdog relies on `IMFShutdown::Shutdown`, called from
+    /// another thread, making a blocked `GetEvent` return. Check that on the
+    /// real hardware MFT: drain every pending event, block in `GetEvent`
+    /// (nothing will arrive: no input is submitted), shut down from another
+    /// thread, expect the wait to end promptly with an error.
+    #[test]
+    #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
+    fn shutdown_from_another_thread_unblocks_get_event() {
+        let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
+        let cfg = SessionConfig {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_bps: 5_000_000,
+            codec: Codec::Hevc,
+            input_format: PixelFormat::Nv12,
+        };
+        let session = MfSession::new(&ctx, cfg).expect("session");
+        // Consume what is already queued (NeedInput credits etc.).
+        while let Ok(_e) = unsafe { session.event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {}
+        let shutdown = SendShutdown(
+            session
+                .transform
+                .cast::<IMFShutdown>()
+                .expect("IMFShutdown"),
+        );
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let s = shutdown;
+            let _ = unsafe { s.0.Shutdown() };
+        });
+        let start = std::time::Instant::now();
+        let r = unsafe { session.event_gen.GetEvent(MF_EVENT_FLAG_NONE) };
+        let waited = start.elapsed();
+        t.join().unwrap();
+        assert!(r.is_err(), "GetEvent returned an event instead of failing");
+        assert!(
+            waited >= std::time::Duration::from_millis(250)
+                && waited < std::time::Duration::from_secs(3),
+            "GetEvent returned after {waited:?}"
+        );
     }
 
     /// Sessions must release their hardware encoder when dropped. Consumer

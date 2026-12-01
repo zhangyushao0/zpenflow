@@ -57,6 +57,12 @@ pub enum EngineError {
     #[error("capture timed out (no frame in {0:?})")]
     CaptureTimeout(Duration),
 
+    /// The hardware encoder produced no event for longer than the stall
+    /// limit (driver hang, GPU reset); it was shut down so the capture
+    /// thread and the session could end instead of hanging.
+    #[error("hardware encoder stopped responding (no event for {0:?})")]
+    EncoderStalled(Duration),
+
     /// The engine wasn't started, or has already been torn down.
     #[error("engine is not in a usable state")]
     NotInitialized,
