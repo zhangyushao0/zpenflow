@@ -137,6 +137,17 @@ pub enum VddError {
         code: Option<i32>,
     },
 
+    /// The resident elevated helper exited before the device came up.
+    #[error(
+        "{why} (helper exit code {code}); see %TEMP%\\penflow-vdd-helper.log for the helper trace"
+    )]
+    ResidentHelperFailed {
+        /// The helper's exit code.
+        code: u32,
+        /// What that exit code means.
+        why: &'static str,
+    },
+
     /// Enable returned success but the device is still in the
     /// `CM_PROB_DISABLED` state. Typically means `devcon enable`
     /// silently no-op'd because the calling process wasn't elevated, or
@@ -856,21 +867,32 @@ fn resident_helper_main(
             }
         };
 
-    // Initial enable.
-    if let Err(e) = devcon_action("enable", instance_id) {
-        log.append(&format!("devcon enable failed: {e}"));
+    // Initial enable. `done` means "the device is up"; on failure the
+    // helper just exits, and the parent, which waits on our process
+    // handle as well, reports the exit code. (Signalling `done` here, as
+    // before, made the parent report success for a failed enable.)
+    let fail = |code: u8| {
         unsafe {
-            let _ = SetEvent(done_evt); // unblock parent so it can fail fast
             let _ = CloseHandle(done_evt);
             let _ = CloseHandle(stop_evt);
         };
-        return ExitCode::from(1);
+        ExitCode::from(code)
+    };
+    if let Err(e) = devcon_action("enable", instance_id) {
+        log.append(&format!("devcon enable failed: {e}"));
+        return fail(HELPER_EXIT_ENABLE_FAILED);
     }
     log.append("devcon enable OK");
-    match verify_devnode_started(instance_id) {
-        Ok(()) => log.append("verify_devnode_started: device is healthy after enable"),
-        Err(e) => log.append(&format!("verify_devnode_started failed: {e}")),
+    if let Err(e) = verify_devnode_started(instance_id) {
+        log.append(&format!(
+            "verify_devnode_started failed: {e}; disabling again"
+        ));
+        if let Err(e) = devcon_action("disable", instance_id) {
+            log.append(&format!("devcon disable after the failed start: {e}"));
+        }
+        return fail(HELPER_EXIT_NOT_STARTED);
     }
+    log.append("verify_devnode_started: device is healthy after enable");
 
     // Tell the parent enable is done. The parent's `enable()` returns
     // here; subsequent `wait_for_virtual_monitor` polls DXGI until the
@@ -975,6 +997,24 @@ fn resident_helper_main(
     exit_code
 }
 
+/// Resident helper exit codes for a failed initial enable.
+const HELPER_EXIT_ENABLE_FAILED: u8 = 1;
+const HELPER_EXIT_NOT_STARTED: u8 = 3;
+
+/// What the parent tells the user when the resident helper exits before
+/// signalling that the device is up.
+fn resident_helper_failure(code: u32) -> VddError {
+    let why = match code {
+        c if c == HELPER_EXIT_ENABLE_FAILED as u32 => "devcon could not enable the virtual display",
+        c if c == HELPER_EXIT_NOT_STARTED as u32 => {
+            "the virtual display was enabled but its driver did not start"
+        }
+        2 => "the elevated helper could not set up (bad arguments or events)",
+        _ => "the elevated helper failed",
+    };
+    VddError::ResidentHelperFailed { code, why }
+}
+
 /// Spawn the elevated resident helper that owns this VDD device's
 /// enable/disable cycle for the lifetime of our process. Blocks until
 /// the helper signals completion of the initial `devcon enable`,
@@ -1070,12 +1110,10 @@ fn spawn_resident_helper(instance_id: &str) -> Result<ResidentHelper, VddError> 
             stop_event: stop_evt,
         })
     } else {
-        // Either helper died or we timed out. Either way bail out and
-        // close handles. Caller falls back to per-call helper or errors.
-        let _ = r; // suppress unused-value warning
-                   // Did the helper exit? If yes, surface its exit code if non-zero.
+        // The helper exited before the device came up (it reports why in
+        // its exit code), or we timed out.
+        let exited = unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0;
         let mut code: u32 = 0;
-        let _ = unsafe { WaitForSingleObject(process, 0) };
         let _ =
             unsafe { windows::Win32::System::Threading::GetExitCodeProcess(process, &mut code) };
         unsafe {
@@ -1083,6 +1121,9 @@ fn spawn_resident_helper(instance_id: &str) -> Result<ResidentHelper, VddError> 
             let _ = CloseHandle(stop_evt);
             let _ = CloseHandle(process);
         };
+        if exited {
+            return Err(resident_helper_failure(code));
+        }
         Err(VddError::ShellExecute(format!(
             "resident helper did not signal enable-done within 30s (exit code: {code})"
         )))
@@ -1509,6 +1550,15 @@ fn wide_z(s: impl AsRef<OsStr>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_helper_failures_say_what_failed() {
+        let msg = resident_helper_failure(HELPER_EXIT_ENABLE_FAILED as u32).to_string();
+        assert!(msg.contains("could not enable"), "{msg}");
+        assert!(msg.contains("penflow-vdd-helper.log"), "{msg}");
+        let msg = resident_helper_failure(HELPER_EXIT_NOT_STARTED as u32).to_string();
+        assert!(msg.contains("did not start"), "{msg}");
+    }
 
     #[test]
     fn heuristic_recognises_canonical_name() {
