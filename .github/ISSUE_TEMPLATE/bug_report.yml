@@ -1,0 +1,109 @@
+name: Bug report / 问题反馈
+description: Something doesn't work as expected. / 某个功能不正常。
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. The more of the fields below you fill in, the faster we can reproduce it.
+        感谢反馈！下面的信息填得越全，我们越快能复现问题。中文、英文都可以。
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / 发生了什么？
+      description: What you did, what you expected, and what happened instead. A short video helps a lot. / 你做了什么、预期是什么、实际发生了什么。有视频最好。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. Connect the tablet in extend mode
+        2. Open Krita, draw short strokes quickly
+        3. Some strokes are missing
+    validations:
+      required: false
+
+  - type: input
+    id: penflow-version
+    attributes:
+      label: Penflow version (PC and Android app) / Penflow 版本（电脑端和平板 App）
+      placeholder: "PC 0.1.4, Android 0.1.4"
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version / Windows 版本
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU(s) / 显卡
+      description: Both if the PC has integrated + dedicated graphics. / 如果有核显和独显，两个都写。
+      placeholder: "NVIDIA RTX 4060 Laptop + Intel UHD"
+    validations:
+      required: true
+
+  - type: input
+    id: tablet
+    attributes:
+      label: Tablet and Android version / 平板型号和 Android 版本
+      placeholder: "Wacom MovinkPad Pro 14, Android 15"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Display mode / 显示模式
+      options:
+        - Extend (virtual display) / 扩展屏
+        - Mirror / 镜像
+        - Input only (tablet screen off) / 只当输入板
+        - Not sure / 不确定
+    validations:
+      required: false
+
+  - type: input
+    id: app
+    attributes:
+      label: Drawing app and its tablet setting / 绘图软件及其数位板设置
+      description: e.g. Krita → Settings → Tablet Input API (Windows Ink or WinTab). / 例如 Krita 的"数位板输入 API"是 Windows Ink 还是 WinTab。
+      placeholder: "Krita 5.2, Windows Ink"
+    validations:
+      required: false
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log file / 日志
+      description: |
+        From Penflow 0.1.5 on, attach `%APPDATA%\Penflow\logs\penflow.log` (drag the file into this box). If the problem happened in an earlier run, the older logs are `penflow.1.log` … `penflow.5.log` in the same folder.
+        从 0.1.5 起，请把 `%APPDATA%\Penflow\logs\penflow.log` 拖到这里。如果问题出现在更早的一次运行，同一文件夹里还有 `penflow.1.log` 到 `penflow.5.log`。
+    validations:
+      required: false
+
+  - type: textarea
+    id: trace
+    attributes:
+      label: Input trace (pen/touch problems) / 输入轨迹（笔或触控问题）
+      description: |
+        For pen or touch problems, a recording of what the tablet sent lets us replay your exact session. Start Penflow from PowerShell like this, reproduce the problem, quit Penflow, and attach the file:
+        笔或触控的问题，可以录一份平板发来的数据，我们能原样回放。按下面的方式从 PowerShell 启动 Penflow，复现问题后退出 Penflow，再把文件附上来：
+
+        ```powershell
+        $env:PENFLOW_INPUT_TRACE = "$env:USERPROFILE\Desktop\penflow-trace.jsonl"
+        & "C:\Program Files\Penflow\penflow-gui.exe"
+        ```
+
+        The file only contains pen/touch coordinates and button states. / 文件里只有笔和触控的坐标与按键状态。
+    validations:
+      required: false

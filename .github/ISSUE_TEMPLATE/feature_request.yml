@@ -1,0 +1,23 @@
+name: Feature request / 功能建议
+description: Suggest something Penflow should do. / 建议 Penflow 增加或改进的功能。
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do? / 你想做到什么？
+      description: The situation and what gets in the way today. / 使用场景，以及现在哪里不方便。
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help? / 你希望怎么改？
+      description: How you imagine it working. If another tool (e.g. the Wacom driver) does this well, describe how it works there. / 你设想的做法；如果别的软件（比如 Wacom 驱动）做得好，可以说说它是怎么做的。
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup (optional) / 你的设备（可选）
+      placeholder: "MovinkPad Pro 14, Windows 11, Clip Studio Paint"
