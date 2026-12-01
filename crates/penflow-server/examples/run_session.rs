@@ -182,6 +182,8 @@ async fn run_session_main() -> Result<(), Box<dyn std::error::Error>> {
         screen_off: false,
         disable_touch: false,
         pen_profile: penflow_core::inject::binding::PenButtonProfile::default(),
+        injector_factory: None,
+        input_trace: std::env::var_os("PENFLOW_INPUT_TRACE").map(Into::into),
     };
 
     // Subscribe to lifecycle events so the operator sees them.

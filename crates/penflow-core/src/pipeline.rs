@@ -654,14 +654,11 @@ mod tests {
             input_format: PixelFormat::Nv12,
         };
         let encoder = backend.make_session(&ctx, session_cfg).expect("session");
-        let capturer = DxgiCapturer::new(
-            // Need a second ctx for capturer since it takes ownership;
-            // both must be on the same adapter (LUID-checked at construction).
-            D3d11Context::create_on_adapter(mon.open_adapter(&factory).expect("adapter2"))
-                .expect("d3d11 #2"),
-            mon,
-        )
-        .expect("capturer");
+        // Same device for capture and encode, exactly like `Engine::start`
+        // (`ctx.clone()`). A second device made the pipeline use DDA textures
+        // across devices: undefined behaviour that crashed this test with an
+        // access violation on HDR desktops.
+        let capturer = DxgiCapturer::new(ctx.clone(), mon).expect("capturer");
 
         let pipeline = Pipeline::start(ctx, capturer, conv, encoder, cfg).expect("start");
         // Force an IDR very early so we don't depend on the encoder's natural

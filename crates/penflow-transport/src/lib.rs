@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(any(unix, windows))]
 pub mod adb;
+pub mod tcp;
 // `pub mod usb_aoa` was removed — the AOA path produced persistent block
 // artifacts on Snapdragon 8s Gen 3 / Adreno 720 that we couldn't fix at
 // the software layer (see `docs/usb-aoa-tearing.md` for the full diagnostic
@@ -36,6 +37,9 @@ pub struct TransportStream {
 }
 
 /// Listener for one Android client at a time.
+// Newer clippy fires `double_must_use` on the `#[must_use]` that
+// `async_trait` adds to its boxed futures; the duplicate is harmless.
+#[allow(unknown_lints, clippy::double_must_use)]
 #[async_trait]
 pub trait Transport: Send + Sync {
     /// Block until exactly one Android client connects and any

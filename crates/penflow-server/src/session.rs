@@ -19,6 +19,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -37,17 +38,20 @@ use penflow_core::Engine;
 use penflow_protocol::{
     encode_frame, extract_h264_nals, extract_hevc_nals, read_frame, write_frame, ClientConfig,
     HelloAndroid, HelloPc, PenEvent, Telemetry, TimeSyncReq, TimeSyncResp, TouchEvent, VideoFrame,
-    CLIENT_CFG_FLAG_HUD, CLIENT_CFG_FLAG_SCREEN_OFF, CODEC_H264, CODEC_HEVC, FRAME_FLAG_EXTENDED,
-    FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG, MSG_HELLO_ANDROID, MSG_HELLO_PC,
-    MSG_PC_GOODBYE, MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY, MSG_TIME_SYNC_REQ,
-    MSG_TIME_SYNC_RESP, MSG_TOUCH_EVENT, MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
+    CLIENT_CFG_FLAG_HUD, CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CODEC_H264,
+    CODEC_HEVC, FRAME_FLAG_EXTENDED, FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG,
+    MSG_HELLO_ANDROID, MSG_HELLO_PC, MSG_PC_GOODBYE, MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY,
+    MSG_TIME_SYNC_REQ, MSG_TIME_SYNC_RESP, MSG_TOUCH_EVENT, MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
 };
 use penflow_transport::{Transport, TransportStream};
 
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+
+use crate::leave_filter::LeaveFilter;
+use crate::trace::{TraceHeader, TraceWriter};
 
 use crate::vdd::{
     force_monitor_mode, snapshot_attached_monitor_keys, wait_for_virtual_monitor, VddController,
@@ -164,6 +168,27 @@ pub struct SessionConfig {
     /// in `service.rs::build_session_config` so the saved bindings
     /// actually reach the synthetic-pointer layer (issue #6).
     pub pen_profile: penflow_core::inject::binding::PenButtonProfile,
+    /// Builds the per-session input injector. `None` = the production
+    /// Win32 injector. Tests and headless runs pass a factory that wraps a
+    /// `RecordingSink`, so a whole session can run without touching the
+    /// live desktop.
+    pub injector_factory: Option<InjectorFactory>,
+    /// Record every inbound client frame to this JSON-lines file (see
+    /// [`crate::trace`]). The GUI fills it from `PENFLOW_INPUT_TRACE`.
+    pub input_trace: Option<PathBuf>,
+}
+
+/// Factory for the per-session [`InputInjector`].
+#[derive(Clone)]
+pub struct InjectorFactory(
+    /// The constructor.
+    pub Arc<dyn Fn() -> penflow_core::EngineResult<InputInjector> + Send + Sync>,
+);
+
+impl std::fmt::Debug for InjectorFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InjectorFactory(..)")
+    }
 }
 
 impl Default for SessionConfig {
@@ -218,6 +243,8 @@ impl Default for SessionConfig {
             screen_off: false,
             disable_touch: false,
             pen_profile: penflow_core::inject::binding::PenButtonProfile::default(),
+            injector_factory: None,
+            input_trace: None,
         }
     }
 }
@@ -273,6 +300,41 @@ impl Session {
     /// that happens in [`run`].
     pub fn new(cfg: SessionConfig) -> Self {
         Self { cfg }
+    }
+
+    fn make_injector(&self) -> Result<InputInjector, SessionError> {
+        Ok(match &self.cfg.injector_factory {
+            Some(f) => (f.0)()?,
+            None => InputInjector::new()?,
+        })
+    }
+
+    /// Open the input trace if one was requested. Failure only logs.
+    fn open_trace(
+        &self,
+        android: &HelloAndroid,
+        target: (i32, i32, u32, u32, u32),
+        vscreen: (i32, i32, u32, u32),
+    ) -> Option<TraceWriter> {
+        let path = self.cfg.input_trace.as_ref()?;
+        let header = TraceHeader {
+            tablet: (android.display_width, android.display_height),
+            target,
+            vscreen,
+        };
+        match TraceWriter::create(path, header) {
+            Ok(w) => {
+                eprintln!("[session] recording input trace to {}", path.display());
+                Some(w)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[session] cannot create input trace {}: {e}",
+                    path.display()
+                );
+                None
+            }
+        }
     }
 
     /// Run one session: open the engine, accept the transport stream, do the
@@ -489,7 +551,11 @@ impl Session {
         //    injection coords are both physical pixels (gate-2 §4.4b).
         //    A single WinRT InputInjector instance handles both pen and
         //    touch — agile object, safe to call from any tokio worker.
-        let injector = Arc::new(Mutex::new(InputInjector::new()?));
+        let injector = Arc::new(Mutex::new(self.make_injector()?));
+        injector
+            .lock()
+            .await
+            .set_release_bindings_on_leave(android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE);
         // Apply user-configured pen-button bindings (issue #6). The
         // injector starts with `PenButtonProfile::default()` baked in;
         // overwriting it here makes the saved settings.json bindings
@@ -625,13 +691,25 @@ impl Session {
                 })
             });
 
+        let vscreen = virtual_screen();
+        let trace = self.open_trace(
+            &android,
+            (
+                engine.monitor().desktop_coords.0,
+                engine.monitor().desktop_coords.1,
+                engine.monitor().width,
+                engine.monitor().height,
+                rotation_deg,
+            ),
+            vscreen,
+        );
         let dispatch = tokio::spawn(read_loop(
             reader,
             writer.clone(),
             injector.clone(),
             coords,
-            android.display_width,
-            android.display_height,
+            vscreen,
+            trace,
             idr_tx,
             session_start,
             self.cfg.disable_touch,
@@ -665,6 +743,10 @@ impl Session {
                 _ = &mut finish_fut => {
                     eprintln!("[session] finish signal — aborting read loop, sending MSG_PC_GOODBYE");
                     dispatch.abort();
+                    // Wait for the task to be gone so its injector handle is
+                    // dropped before teardown continues (deterministic
+                    // release of held input, before the engine / VDD stop).
+                    let _ = (&mut dispatch).await;
                     break Ok(());
                 }
             }
@@ -673,6 +755,9 @@ impl Session {
         if let Some(task) = periodic_idr {
             task.abort();
         }
+        // Last handle to the injector: its Drop releases any held keys /
+        // buttons and lifts the pen while the target monitor still exists.
+        drop(injector);
         stop.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_millis(500), frame_pump).await;
         let _ = tokio::time::timeout(Duration::from_millis(500), telemetry_pump).await;
@@ -747,11 +832,14 @@ impl Session {
         // `InputInjector::new` sets PER_MONITOR_AWARE_V2 process-wide.
         // We must build it before re-enumerating monitors, otherwise
         // DXGI reports DIPs on scaled displays.
-        let injector = Arc::new(Mutex::new(InputInjector::new()?));
-        injector
-            .lock()
-            .await
-            .set_pen_profile(self.cfg.pen_profile.clone());
+        let injector = Arc::new(Mutex::new(self.make_injector()?));
+        {
+            let mut inj = injector.lock().await;
+            inj.set_pen_profile(self.cfg.pen_profile.clone());
+            inj.set_release_bindings_on_leave(
+                android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
+            );
+        }
 
         // Re-enumerate now that DPI awareness is set. Match by LUID +
         // device_name; fall back to cached info on error.
@@ -830,13 +918,25 @@ impl Session {
         // through to the MSG_PC_GOODBYE write below. Routing `finish`
         // through here (instead of letting the caller drop the whole
         // future on Pause) is what keeps that write reachable.
+        let vscreen = virtual_screen();
+        let trace = self.open_trace(
+            &android,
+            (
+                monitor.desktop_coords.0,
+                monitor.desktop_coords.1,
+                monitor.width,
+                monitor.height,
+                rotation_deg,
+            ),
+            vscreen,
+        );
         let read_future = read_loop(
             reader,
             writer.clone(),
             injector,
             coords,
-            android.display_width,
-            android.display_height,
+            vscreen,
+            trace,
             idr_tx,
             session_start,
             self.cfg.disable_touch,
@@ -1014,73 +1114,174 @@ async fn telemetry_pump(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_loop<R: AsyncRead + Unpin>(
+/// Virtual-screen rect `(x, y, w, h)`. Captured once per session —
+/// topology changes need a session restart for the rest of the engine
+/// anyway.
+fn virtual_screen() -> (i32, i32, u32, u32) {
+    #[cfg(windows)]
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32,
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
+        )
+    }
+    #[cfg(not(windows))]
+    (0, 0, 1, 1)
+}
+
+/// Pass on a held `leave` before the read loop ends.
+async fn flush_leave(
+    filter: &mut LeaveFilter,
+    injector: &Mutex<InputInjector>,
+    coords: &AffineTransform,
+    vscreen: (i32, i32, u32, u32),
+) {
+    if let Some(leave) = filter.flush() {
+        inject_pen_event(injector, &leave, coords, vscreen).await;
+    }
+}
+
+async fn inject_pen_event(
+    injector: &Mutex<InputInjector>,
+    ev: &PenEvent,
+    coords: &AffineTransform,
+    vscreen: (i32, i32, u32, u32),
+) {
+    let sample = pen_sample_from_event(ev, coords, vscreen);
+    if let Err(e) = injector.lock().await.inject_pen(&sample) {
+        eprintln!("[read_loop] pen inject failed: {e:?}");
+    }
+}
+
+/// Wire pen event → injector sample. Pure, so trace replay maps events
+/// exactly like a live session.
+///
+/// `x`/`y` are desktop pixels for the synthetic-pointer path; the VMulti
+/// logical coords are scaled across the virtual screen.
+pub fn pen_sample_from_event(
+    pe: &PenEvent,
+    coords: &AffineTransform,
+    vscreen: (i32, i32, u32, u32),
+) -> PenSample {
+    let (x, y) = coords.map_to_pixel(pe.x_norm, pe.y_norm);
+    let (x_logical, y_logical) = coords.map_to_vmulti(pe.x_norm, pe.y_norm, vscreen.2, vscreen.3);
+    PenSample {
+        x,
+        y,
+        x_logical,
+        y_logical,
+        pressure: pe.pressure,
+        tilt_x_deg: pe.tilt_x as i32,
+        tilt_y_deg: pe.tilt_y as i32,
+        in_range: pe.phase != 4,               // 4 = leave
+        in_contact: matches!(pe.phase, 1 | 2), // down or move
+        eraser: pe.tool == 1,
+        buttons: pe.buttons,
+        captured_at: None,
+    }
+}
+
+/// Wire touch event → injector snapshot (only contacts currently down;
+/// the injector derives Down/Up from the diff with the previous snapshot).
+pub fn touch_points_from_event(te: &TouchEvent, coords: &AffineTransform) -> Vec<TouchPoint> {
+    te.contacts
+        .iter()
+        .map(|c| {
+            let (x, y) = coords.map_to_pixel(c.x_norm, c.y_norm);
+            TouchPoint {
+                id: c.pointer_id as u32,
+                x,
+                y,
+                state: TouchState::Update,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
     injector: Arc<Mutex<InputInjector>>,
     coords: AffineTransform,
-    android_w: u16,
-    android_h: u16,
+    vscreen: (i32, i32, u32, u32),
+    mut trace: Option<TraceWriter>,
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
     session_start: Instant,
     disable_touch: bool,
 ) -> Result<(), SessionError> {
-    let _ = (android_w, android_h); // captured for future use
+    // Frames are read on their own task: `read_frame` is not cancel-safe, so
+    // it can't sit in a `select!` next to the leave-filter timer.
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(256);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let r = read_frame(&mut reader).await;
+            let end = r.is_err();
+            if frame_tx.send(r).await.is_err() || end {
+                break;
+            }
+        }
+    });
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _reader_guard = AbortOnDrop(reader_task);
 
-    // Virtual-screen dimensions. Used to convert VMulti's normalized
-    // [0,1] tablet coords onto its logical-axis [0, 32767] range scaled
-    // across the full desktop. Captured once per session — monitor
-    // topology changes are rare and would require a session restart for
-    // the rest of the engine anyway.
-    #[cfg(windows)]
-    let (vscreen_w, vscreen_h) = unsafe {
-        (
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32,
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
-        )
-    };
-    #[cfg(not(windows))]
-    let (vscreen_w, vscreen_h) = (1u32, 1u32);
+    let mut leave_filter = LeaveFilter::new();
+    // Test-only switch: reproduce the pre-filter behaviour (A/B runs).
+    let filter_leaves = std::env::var("PENFLOW_DISABLE_LEAVE_FILTER").as_deref() != Ok("1");
     loop {
-        let (msg_id, payload) = match read_frame(&mut reader).await {
-            Ok(v) => v,
-            Err(penflow_protocol::ProtocolError::Io(e))
+        let deadline = leave_filter.deadline();
+        let next = tokio::select! {
+            r = frame_rx.recv() => r,
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now).into()),
+                if deadline.is_some() =>
+            {
+                if let Some(leave) = leave_filter.flush() {
+                    inject_pen_event(&injector, &leave, &coords, vscreen).await;
+                }
+                continue;
+            }
+        };
+        let (msg_id, payload) = match next {
+            Some(Ok(v)) => v,
+            Some(Err(penflow_protocol::ProtocolError::Io(e)))
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
                 ) =>
             {
+                flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
                 return Ok(());
             }
-            Err(e) => return Err(e.into()),
+            Some(Err(e)) => return Err(e.into()),
+            None => {
+                flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
+                return Ok(());
+            }
         };
+
+        if let Some(t) = trace.as_mut() {
+            if let Err(e) = t.record(msg_id, &payload) {
+                eprintln!("[read_loop] input trace write failed, stopping trace: {e}");
+                trace = None;
+            }
+        }
 
         match msg_id {
             MSG_PEN_EVENT => {
                 let pe = PenEvent::decode(&payload)?;
-                let (x, y) = coords.map_to_pixel(pe.x_norm, pe.y_norm);
-                // VMulti logical coords, scaled across the virtual screen.
-                // The Win32 / WinRT fallback path ignores these; the
-                // VMulti path uses them and ignores the i32 pixels above.
-                let (vx_log, vy_log) =
-                    coords.map_to_vmulti(pe.x_norm, pe.y_norm, vscreen_w, vscreen_h);
-                let sample = PenSample {
-                    x,
-                    y,
-                    x_logical: vx_log,
-                    y_logical: vy_log,
-                    pressure: pe.pressure,
-                    tilt_x_deg: pe.tilt_x as i32,
-                    tilt_y_deg: pe.tilt_y as i32,
-                    in_range: pe.phase != 4,               // 4 = leave
-                    in_contact: matches!(pe.phase, 1 | 2), // down or move
-                    eraser: pe.tool == 1,
-                    buttons: pe.buttons,
-                    captured_at: None,
-                };
-                let mut inj = injector.lock().await;
-                if let Err(e) = inj.inject_pen(&sample) {
-                    eprintln!("[read_loop] pen inject failed: {e:?}");
+                if filter_leaves {
+                    for ev in leave_filter.push(pe, Instant::now()) {
+                        inject_pen_event(&injector, &ev, &coords, vscreen).await;
+                    }
+                } else {
+                    inject_pen_event(&injector, &pe, &coords, vscreen).await;
                 }
             }
             MSG_TOUCH_EVENT => {
@@ -1095,22 +1296,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     }
                     continue;
                 }
-                let snapshot: Vec<TouchPoint> = te
-                    .contacts
-                    .iter()
-                    .map(|c| {
-                        let (x, y) = coords.map_to_pixel(c.x_norm, c.y_norm);
-                        TouchPoint {
-                            id: c.pointer_id as u32,
-                            x,
-                            y,
-                            // Android sends only currently-down contacts;
-                            // InputInjector synthesises Down/Up transitions
-                            // from the diff with the previous snapshot.
-                            state: TouchState::Update,
-                        }
-                    })
-                    .collect();
+                let snapshot = touch_points_from_event(&te, &coords);
                 let mut inj = injector.lock().await;
                 if let Err(e) = inj.inject_touch(&snapshot) {
                     eprintln!("[read_loop] touch inject failed: {e:?}");
@@ -1141,6 +1327,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
             }
             MSG_ANDROID_GOODBYE => {
                 eprintln!("[read_loop] android sent goodbye");
+                flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
                 return Ok(());
             }
             other => {
