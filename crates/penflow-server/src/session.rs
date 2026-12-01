@@ -1231,7 +1231,7 @@ pub fn pen_sample_from_event(
     vscreen: (i32, i32, u32, u32),
 ) -> PenSample {
     let (x, y) = coords.map_to_pixel(pe.x_norm, pe.y_norm);
-    let (x_logical, y_logical) = coords.map_to_vmulti(pe.x_norm, pe.y_norm, vscreen.2, vscreen.3);
+    let (x_logical, y_logical) = coords.map_to_vmulti(pe.x_norm, pe.y_norm, vscreen);
     PenSample {
         x,
         y,

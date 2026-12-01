@@ -28,6 +28,7 @@ Administrators.
 | `Invoke-PenflowVMTest.ps1` | `crates/penflow-sim/scenarios/vm-suite.json`: pen/button scenarios through VMulti and the synthetic pointer, observed by `penflow-probe` (held keys, stray clicks, pointer downs). A case fails if no pen input reached Windows at all. |
 | `Invoke-PenflowKritaTest.ps1` | Plays a scenario or recorded trace into Krita and counts the strokes on the exported canvas (#48). `-TabletApi windowsink\|wintab`, `-NoLeaveFilter` (behave like the released PC side), `-Repeat N`. Images and results land in `<root>\results`. |
 | `Measure-StrokeWidth.ps1` | Stroke thickness along a stroke. With `scenarios/pressure-ramp.json` this shows whether the app really gets pen pressure. |
+| `guest/Set-MonitorLayout.ps1` | Run in the guest (through `Invoke-GuestInteractive`) to move the second display `-Side Left\|Right\|Above` the primary. Needs a second display, e.g. the virtual display driver. With the second display left of or above the primary, `Invoke-PenflowVMTest.ps1 -Backend vmulti` checks that the pen lands on the target monitor; before the fix for #64 it landed one monitor to the left and no pen input reached the probe. |
 
 Hardware tests (`cargo test -p penflow-core -- --include-ignored`) can run in
 the guest too: build them with `+crt-static` (see `Build-PenflowSimForVM` in
