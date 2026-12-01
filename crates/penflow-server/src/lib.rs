@@ -8,6 +8,7 @@
 #![deny(missing_docs)]
 
 pub mod leave_filter;
+pub mod logfile;
 #[cfg(windows)]
 pub mod session;
 pub mod trace;
