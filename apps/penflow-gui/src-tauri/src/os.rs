@@ -193,46 +193,30 @@ mod imp {
     /// reuse that elevation if we're already running as admin.
     pub fn create_admin_task(with_logon_trigger: bool) -> std::io::Result<()> {
         let exe = current_exe()?;
-        // schtasks /TR wants the program path quoted if it has spaces,
-        // and the surrounding quotes must be PART OF the value — so we
-        // wrap the exe path in escaped quotes inside the arg string.
-        let tr = format!("\"{}\"", exe.display());
+        let user = current_user();
+        let xml = super::admin_task_xml(&exe.to_string_lossy(), &user, with_logon_trigger);
+        // schtasks /XML wants a file; UTF-16 LE with a BOM is what Task
+        // Scheduler itself exports.
+        let path = std::env::temp_dir().join(format!("penflow-task-{}.xml", std::process::id()));
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in xml.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&path, bytes)?;
+        let path_s = path.to_string_lossy().into_owned();
+        let r = run_schtasks(&["/Create", "/TN", ADMIN_TASK_NAME, "/XML", &path_s, "/F"]);
+        let _ = std::fs::remove_file(&path);
+        r
+    }
 
-        // Build args. ONLOGON gets a real trigger; the no-trigger
-        // variant uses "ONCE" with a far-future date that never fires
-        // (schtasks /Create requires SOME schedule).
-        let args: Vec<&str> = if with_logon_trigger {
-            vec![
-                "/Create",
-                "/TN",
-                ADMIN_TASK_NAME,
-                "/TR",
-                &tr,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ]
-        } else {
-            vec![
-                "/Create",
-                "/TN",
-                ADMIN_TASK_NAME,
-                "/TR",
-                &tr,
-                "/SC",
-                "ONCE",
-                "/ST",
-                "00:00",
-                "/SD",
-                "01/01/2099",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ]
-        };
-        run_schtasks(&args)
+    /// `DOMAIN\user` of the signed-in user, for the logon trigger and the
+    /// task principal.
+    fn current_user() -> String {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        match std::env::var("USERDOMAIN") {
+            Ok(d) if !d.is_empty() => format!("{d}\\{user}"),
+            _ => user,
+        }
     }
 
     /// Delete the `Penflow` task. No-op if it doesn't exist. Needs admin
@@ -419,3 +403,154 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// Task Scheduler definition for the "run as administrator" task.
+///
+/// `schtasks /Create /SC ONLOGON /RL HIGHEST` left everything else at Task
+/// Scheduler's defaults: don't start on battery and stop when the laptop
+/// is unplugged, kill after 72 hours, below-normal priority, and a logon
+/// trigger that fires for *every* user. For a program that runs all day
+/// that meant Penflow vanished when a laptop was unplugged or after three
+/// days, and captured/encoded at low priority. Here every one of those is
+/// set explicitly. Without the logon trigger the task has no trigger at
+/// all and only runs on demand (`schtasks /Run`).
+pub fn admin_task_xml(exe: &str, user: &str, with_logon_trigger: bool) -> String {
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+    let (exe, user) = (esc(exe), esc(user));
+    let triggers = if with_logon_trigger {
+        format!(
+            "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts Penflow with administrator rights without a UAC prompt.</Description></RegistrationInfo>
+  {triggers}
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{exe}</Command></Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+#[cfg(test)]
+mod task_xml_tests {
+    use super::admin_task_xml;
+
+    #[test]
+    fn task_survives_battery_and_long_runs_at_normal_priority() {
+        let x = admin_task_xml(r"C:\Program Files\Penflow\penflow-gui.exe", r"PC\me", true);
+        for needle in [
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<Priority>4</Priority>",
+            "<RunLevel>HighestAvailable</RunLevel>",
+            r"<LogonTrigger><Enabled>true</Enabled><UserId>PC\me</UserId></LogonTrigger>",
+            r"<Command>C:\Program Files\Penflow\penflow-gui.exe</Command>",
+        ] {
+            assert!(x.contains(needle), "missing {needle} in\n{x}");
+        }
+    }
+
+    #[test]
+    fn on_demand_task_has_no_trigger() {
+        let x = admin_task_xml(r"C:\p.exe", "me", false);
+        assert!(!x.contains("<Triggers>"));
+    }
+
+    #[test]
+    fn paths_and_names_are_escaped() {
+        let x = admin_task_xml(r"C:\R&D <x>\p.exe", "a&b", true);
+        assert!(x.contains(r"C:\R&amp;D &lt;x&gt;\p.exe"));
+        assert!(x.contains("<UserId>a&amp;b</UserId>"));
+    }
+
+    /// Register the XML with the real Task Scheduler (needs an elevated
+    /// shell, e.g. in the test VM) and read back what it stored.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs elevation; registers and deletes a scheduled task"]
+    fn task_scheduler_accepts_the_definition() {
+        let name = format!("PenflowTaskTest{}", std::process::id());
+        let user = format!(
+            "{}\\{}",
+            std::env::var("USERDOMAIN").unwrap(),
+            std::env::var("USERNAME").unwrap()
+        );
+        let xml = admin_task_xml(r"C:\Windows\System32\notepad.exe", &user, true);
+        let path = std::env::temp_dir().join(format!("{name}.xml"));
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in xml.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let run = |args: &[&str]| {
+            std::process::Command::new("schtasks.exe")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let created = run(&[
+            "/Create",
+            "/TN",
+            &name,
+            "/XML",
+            &path.to_string_lossy(),
+            "/F",
+        ]);
+        let stored = run(&["/Query", "/TN", &name, "/XML"]);
+        let _ = run(&["/Delete", "/TN", &name, "/F"]);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            created.status.success(),
+            "create failed: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let stored = String::from_utf8_lossy(&stored.stdout).into_owned();
+        for needle in [
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<Priority>4</Priority>",
+            "<RunLevel>HighestAvailable</RunLevel>",
+        ] {
+            assert!(
+                stored.contains(needle),
+                "stored task lacks {needle}:\n{stored}"
+            );
+        }
+    }
+}

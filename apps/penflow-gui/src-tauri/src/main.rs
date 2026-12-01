@@ -66,7 +66,7 @@ fn save_settings(state: tauri::State<'_, AppState>, new: Settings) -> Result<(),
         if let Err(e) = os::delete_admin_task() {
             return Err(format!("admin task delete failed: {e}"));
         }
-        if let Err(e) = os::set_autostart(new.autostart) {
+        if let Err(e) = os::set_autostart(wants_run_key(&new)) {
             return Err(format!("autostart toggle failed: {e}"));
         }
     }
@@ -197,6 +197,12 @@ async fn install_vdd(
     Ok(())
 }
 
+/// Whether the HKCU Run entry should exist: only for autostart without
+/// run_as_admin (with it, the scheduled task's logon trigger starts
+/// Penflow). See the table in `save_settings`.
+fn wants_run_key(s: &Settings) -> bool {
+    s.autostart && !s.run_as_admin
+}
 /// Restore + focus the main window after a tray click or the "Show"
 /// menu item. Handles the un-minimized + hidden combo (clicking X
 /// hides; if the user had also minimized first the window is both
@@ -289,8 +295,10 @@ fn main() -> std::process::ExitCode {
     let initial_settings = settings::load();
 
     // Sync the autostart registry entry with the saved setting on every
-    // launch so manual edits to the Run key don't drift out of band.
-    if let Err(e) = os::set_autostart(initial_settings.autostart) {
+    // launch so manual edits to the Run key don't drift out of band. Same
+    // rule as save_settings: with run_as_admin the scheduled task does the
+    // logon start, and a Run entry as well meant two launches per logon.
+    if let Err(e) = os::set_autostart(wants_run_key(&initial_settings)) {
         eprintln!("[gui] autostart sync failed: {e}");
     }
 
@@ -330,6 +338,16 @@ fn main() -> std::process::ExitCode {
         }
         if handed_off {
             std::process::exit(0);
+        }
+    }
+
+    // Running elevated with run_as_admin on: re-register the scheduled task
+    // from the current definition (no UAC needed when elevated). Tasks
+    // created by older versions kept Task Scheduler's defaults, which stop
+    // Penflow on battery and after 72 hours; this updates them in place.
+    if initial_settings.run_as_admin && os::is_elevated() {
+        if let Err(e) = os::create_admin_task(initial_settings.autostart) {
+            eprintln!("[gui] refreshing the admin task failed: {e}");
         }
     }
 
@@ -496,4 +514,28 @@ fn main() -> std::process::ExitCode {
     });
 
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+
+    #[test]
+    fn run_key_only_without_admin_task() {
+        let mut s = Settings::default();
+        for (autostart, admin, want) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, false),
+            (true, true, false),
+        ] {
+            s.autostart = autostart;
+            s.run_as_admin = admin;
+            assert_eq!(
+                wants_run_key(&s),
+                want,
+                "autostart={autostart} admin={admin}"
+            );
+        }
+    }
 }
