@@ -4,8 +4,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod os;
+mod retry;
 mod service;
 mod settings;
+mod single_instance;
 
 use std::sync::{Arc, RwLock};
 
@@ -252,6 +254,21 @@ fn main() -> std::process::ExitCode {
         return penflow_server::vdd::helper_main(&argv[1..]);
     }
 
+    // One GUI per session, decided before anything with side effects: a
+    // second launch must not rotate the running copy's log file or touch
+    // the autostart entry. It shows the running copy's window and exits.
+    // A launch that finds the guard taken waits a few seconds first: the
+    // admin hand-off below starts the elevated copy and then exits, which
+    // releases the guard to it.
+    #[cfg(windows)]
+    let instance: &'static single_instance::Guard = match single_instance::acquire(
+        &single_instance::Names::for_app("Penflow"),
+        std::time::Duration::from_secs(5),
+    ) {
+        single_instance::Outcome::First(g) => Box::leak(Box::new(g)),
+        single_instance::Outcome::AlreadyRunning => return std::process::ExitCode::SUCCESS,
+    };
+
     // Release builds have no console: send every eprintln! diagnostic
     // (engine, session, transport) to %APPDATA%\Penflow\logs\penflow.log,
     // keeping the previous 5 runs. Debug builds keep the console.
@@ -416,6 +433,16 @@ fn main() -> std::process::ExitCode {
                         }
                     })
                     .build(app)?;
+
+                // Another launch asks us to come to the front.
+                #[cfg(windows)]
+                {
+                    let handle = app.handle().clone();
+                    single_instance::listen(instance, move || {
+                        let h = handle.clone();
+                        let _ = handle.run_on_main_thread(move || show_main_window(&h));
+                    });
+                }
 
                 // Auto-start the service on launch.
                 let svc = Arc::clone(&service);
