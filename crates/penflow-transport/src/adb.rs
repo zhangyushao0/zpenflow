@@ -19,8 +19,8 @@
 //! `READY_BYTE = 0xA5` probe is still TODO and lands when the Android client
 //! adds support.
 
-use std::io;
-use std::process::{Command, Output, Stdio};
+use std::io::{self, Read};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 /// `CREATE_NO_WINDOW` from `wincon.h`. We attach this flag to every
@@ -132,6 +132,9 @@ pub struct AdbLocalAbstractTransport {
     /// `adb` executable path. Lets tests / packaged installers override.
     adb_path: String,
     reverse_active: Mutex<bool>,
+    /// `adb track-devices` child that re-applies the rule after a device
+    /// reconnects. Killed on shutdown / drop.
+    watcher: std::sync::Mutex<Option<Child>>,
 }
 
 impl AdbLocalAbstractTransport {
@@ -183,36 +186,26 @@ impl AdbLocalAbstractTransport {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let bound_port = listener.local_addr()?.port();
 
-        // 3. Set up the reverse tunnel. Also defensively remove any
-        //    stale rule from a prior crashed Penflow that didn't run
-        //    its Drop impl — that rule would point at a defunct TCP
-        //    port, and overwriting via plain `adb reverse` should be
-        //    fine in practice but let's be explicit.
+        // 3. Set up the reverse tunnel on every ready device. A plain
+        //    `adb reverse` fails with "more than one device/emulator" as
+        //    soon as a phone or emulator is attached too, so each device
+        //    is addressed with `-s`.
         {
             let adb_path = adb_path.clone();
             let abstract_name = abstract_name.clone();
             tokio::task::spawn_blocking(move || {
-                // Best-effort: ignore errors (no rule present is fine).
-                let _ = run_adb(
-                    &adb_path,
-                    &[
-                        "reverse",
-                        "--remove",
-                        &format!("localabstract:{abstract_name}"),
-                    ],
-                );
-                run_adb(
-                    &adb_path,
-                    &[
-                        "reverse",
-                        &format!("localabstract:{abstract_name}"),
-                        &format!("tcp:{bound_port}"),
-                    ],
-                )
+                let out = run_adb(&adb_path, &["devices"])?;
+                let devices = parse_device_list(&String::from_utf8_lossy(&out.stdout));
+                reverse_on_devices(&adb_path, &abstract_name, bound_port, &devices)
             })
             .await
             .map_err(|e| io::Error::other(format!("spawn_blocking join: {e}")))??;
         }
+
+        // 4. A replugged (or reconnected) device comes back without the
+        //    rule, and the tablet could never reach us again. Watch the
+        //    device list and re-apply it whenever a device becomes ready.
+        let watcher = spawn_device_watcher(&adb_path, &abstract_name, bound_port);
 
         Ok(Self {
             abstract_name,
@@ -220,7 +213,17 @@ impl AdbLocalAbstractTransport {
             bound_port,
             adb_path,
             reverse_active: Mutex::new(true),
+            watcher: std::sync::Mutex::new(watcher),
         })
+    }
+
+    fn stop_watcher(&self) {
+        if let Ok(mut w) = self.watcher.lock() {
+            if let Some(mut child) = w.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
     }
 
     /// The PC-side TCP port that ADB is forwarding to.
@@ -262,6 +265,8 @@ impl Transport for AdbLocalAbstractTransport {
             let mut g = self.listener.lock().await;
             *g = None;
         }
+        // Stop re-applying the rule before removing it.
+        self.stop_watcher();
         // Best-effort remove the reverse rule. If adb is gone or the rule
         // isn't there any more, nothing useful to surface; log-and-ignore.
         let mut active = self.reverse_active.lock().await;
@@ -273,17 +278,7 @@ impl Transport for AdbLocalAbstractTransport {
                 tokio::task::spawn_blocking({
                     let adb_path = self.adb_path.clone();
                     let abstract_name = self.abstract_name.clone();
-                    move || {
-                        let mut cmd = Command::new(&adb_path);
-                        cmd.args([
-                            "reverse",
-                            "--remove",
-                            &format!("localabstract:{abstract_name}"),
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                        let _ = silent(&mut cmd).status();
-                    }
+                    move || remove_on_all_devices(&adb_path, &abstract_name)
                 }),
             )
             .await;
@@ -295,23 +290,190 @@ impl Transport for AdbLocalAbstractTransport {
 
 impl Drop for AdbLocalAbstractTransport {
     fn drop(&mut self) {
+        self.stop_watcher();
         // Best-effort cleanup. `try_lock` because we may be in a sync drop
         // context and shouldn't deadlock if shutdown() is also racing.
         if let Ok(mut active) = self.reverse_active.try_lock() {
             if *active {
-                let mut cmd = Command::new(&self.adb_path);
-                cmd.args([
-                    "reverse",
-                    "--remove",
-                    &format!("localabstract:{}", self.abstract_name),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-                let _ = silent(&mut cmd).status();
+                remove_on_all_devices(&self.adb_path, &self.abstract_name);
                 *active = false;
             }
         }
     }
+}
+
+/// `(serial, state)` pairs from `adb devices` output or one
+/// `adb track-devices` block. States seen in practice: `device` (ready),
+/// `unauthorized`, `authorizing`, `offline`, `recovery`, ...
+pub(crate) fn parse_device_list(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter(|l| !l.starts_with("List of devices") && !l.starts_with('*'))
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let serial = parts.next()?;
+            let state = parts.next()?;
+            Some((serial.to_string(), state.to_string()))
+        })
+        .collect()
+}
+
+/// Read one `adb track-devices` block: four hex digits giving the length,
+/// then that many bytes of `serial\tstate\n` lines. `None` at EOF.
+///
+/// adb on Windows writes stdout in text mode, so every `\n` arrives as
+/// `\r\n` while the length counts only the `\n`. Carriage returns are
+/// dropped before counting.
+pub(crate) fn read_track_block(r: &mut impl Read) -> io::Result<Option<String>> {
+    /// Next `n` bytes, not counting `\r`. `None` if the stream ends first.
+    fn take(r: &mut impl Read, n: usize) -> io::Result<Option<Vec<u8>>> {
+        let mut v = Vec::with_capacity(n);
+        let mut b = [0u8; 1];
+        while v.len() < n {
+            if r.read(&mut b)? == 0 {
+                return Ok(None);
+            }
+            if b[0] != b'\r' {
+                v.push(b[0]);
+            }
+        }
+        Ok(Some(v))
+    }
+    let Some(len) = take(r, 4)? else {
+        return Ok(None);
+    };
+    let len = std::str::from_utf8(&len)
+        .ok()
+        .and_then(|s| usize::from_str_radix(s, 16).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad track-devices length"))?;
+    let body = take(r, len)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "track-devices block cut short",
+        )
+    })?;
+    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
+}
+/// Install `localabstract:<name> -> tcp:<port>` on every ready device.
+/// Succeeds if at least one device got the rule; otherwise the error says
+/// what state the attached devices are in.
+fn reverse_on_devices(
+    adb_path: &str,
+    abstract_name: &str,
+    port: u16,
+    devices: &[(String, String)],
+) -> io::Result<()> {
+    let ready: Vec<&str> = devices
+        .iter()
+        .filter(|(_, state)| state == "device")
+        .map(|(serial, _)| serial.as_str())
+        .collect();
+    if ready.is_empty() {
+        return Err(io::Error::other(no_ready_device_message(devices)));
+    }
+    let mut last_err = None;
+    let mut ok = 0;
+    for serial in &ready {
+        match reverse_on(adb_path, serial, abstract_name, port) {
+            Ok(()) => ok += 1,
+            Err(e) => {
+                eprintln!("[adb] reverse on {serial} failed: {e}");
+                last_err = Some(e);
+            }
+        }
+    }
+    match (ok, last_err) {
+        (0, Some(e)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn reverse_on(adb_path: &str, serial: &str, abstract_name: &str, port: u16) -> io::Result<()> {
+    let local = format!("localabstract:{abstract_name}");
+    // `adb reverse` replaces an existing rule for the same name (no
+    // --no-rebind), including a stale one from a Penflow that died
+    // without cleaning up. No remove first: that would open a window in
+    // which a connecting tablet finds no rule.
+    run_adb(
+        adb_path,
+        &["-s", serial, "reverse", &local, &format!("tcp:{port}")],
+    )?;
+    Ok(())
+}
+
+fn remove_on_all_devices(adb_path: &str, abstract_name: &str) {
+    let local = format!("localabstract:{abstract_name}");
+    let Ok(out) = run_adb(adb_path, &["devices"]) else {
+        return;
+    };
+    for (serial, state) in parse_device_list(&String::from_utf8_lossy(&out.stdout)) {
+        if state == "device" {
+            let _ = run_adb(adb_path, &["-s", &serial, "reverse", "--remove", &local]);
+        }
+    }
+}
+
+pub(crate) fn no_ready_device_message(devices: &[(String, String)]) -> String {
+    if devices.is_empty() {
+        return "no Android device found: connect the tablet by USB and enable USB debugging"
+            .to_string();
+    }
+    let list = devices
+        .iter()
+        .map(|(s, st)| format!("{s} ({st})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if devices.iter().any(|(_, st)| st == "unauthorized") {
+        format!("USB debugging not allowed yet: accept the prompt on the tablet [{list}]")
+    } else {
+        format!("no device ready for adb [{list}]")
+    }
+}
+
+/// Run `adb track-devices` and re-apply the rule on every device that
+/// becomes ready. Returns the child so the caller can stop it.
+fn spawn_device_watcher(adb_path: &str, abstract_name: &str, port: u16) -> Option<Child> {
+    let mut cmd = Command::new(adb_path);
+    cmd.arg("track-devices")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = match silent(&mut cmd).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "[adb] track-devices failed to start ({e}); a replugged tablet will need a restart"
+            );
+            return None;
+        }
+    };
+    let stdout = child.stdout.take()?;
+    let adb_path = adb_path.to_string();
+    let abstract_name = abstract_name.to_string();
+    std::thread::Builder::new()
+        .name("adb-track-devices".into())
+        .spawn(move || {
+            let mut ready = std::collections::HashSet::<String>::new();
+            let mut stdout = io::BufReader::new(stdout);
+            while let Ok(Some(block)) = read_track_block(&mut stdout) {
+                let now: std::collections::HashSet<String> = parse_device_list(&block)
+                    .into_iter()
+                    .filter(|(_, state)| state == "device")
+                    .map(|(serial, _)| serial)
+                    .collect();
+                // The first block lists devices bind() already set up;
+                // re-applying there is harmless, and covers a device that
+                // became ready in between.
+                for serial in now.difference(&ready) {
+                    match reverse_on(&adb_path, serial, &abstract_name, port) {
+                        Ok(()) => eprintln!("[adb] {serial} ready: reverse tunnel (re)applied"),
+                        Err(e) => eprintln!("[adb] {serial} ready but reverse failed: {e}"),
+                    }
+                }
+                ready = now;
+            }
+        })
+        .ok()?;
+    Some(child)
 }
 
 /// Resolve a `Command::new(name)` style target through scoop's shim layer.
@@ -463,5 +625,200 @@ mod resolve_through_shim_tests {
         let _ = std::fs::remove_dir_all(&tmp);
 
         assert_eq!(resolved, real_target.to_string_lossy());
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn parses_adb_devices_output() {
+        let out = "* daemon not running; starting now at tcp:5037\n\
+                   * daemon started successfully\n\
+                   List of devices attached\n\
+                   5il21u1003366\tdevice\n\
+                   emulator-5554\toffline\n\
+                   R58M\tunauthorized\n\n";
+        assert_eq!(
+            parse_device_list(out),
+            vec![
+                ("5il21u1003366".into(), "device".into()),
+                ("emulator-5554".into(), "offline".into()),
+                ("R58M".into(), "unauthorized".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_track_devices_blocks() {
+        // Captured from a real `adb reconnect` of a MovinkPad.
+        let raw = b"00165il21u1003366\toffline\n0000001a5il21u1003366\tauthorizing\n00155il21u1003366\tdevice\n";
+        let mut r = &raw[..];
+        let blocks: Vec<String> =
+            std::iter::from_fn(|| read_track_block(&mut r).unwrap()).collect();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(
+            parse_device_list(&blocks[0]),
+            vec![("5il21u1003366".into(), "offline".into())]
+        );
+        assert!(
+            parse_device_list(&blocks[1]).is_empty(),
+            "0000 = no devices"
+        );
+        assert_eq!(
+            parse_device_list(&blocks[3]),
+            vec![("5il21u1003366".into(), "device".into())]
+        );
+    }
+
+    #[test]
+    fn track_blocks_survive_windows_text_mode() {
+        // What adb.exe actually writes on Windows: CRLF, length counts LF.
+        let raw = b"00155il21u1003366\tdevice\r\n00165il21u1003366\toffline\r\n";
+        let mut r = &raw[..];
+        let a = read_track_block(&mut r).unwrap().unwrap();
+        let b = read_track_block(&mut r).unwrap().unwrap();
+        assert_eq!(
+            parse_device_list(&a),
+            vec![("5il21u1003366".into(), "device".into())]
+        );
+        assert_eq!(
+            parse_device_list(&b),
+            vec![("5il21u1003366".into(), "offline".into())]
+        );
+        assert!(read_track_block(&mut r).unwrap().is_none());
+    }
+
+    #[test]
+    fn bad_track_length_is_an_error() {
+        let mut r = &b"zz12abc"[..];
+        assert!(read_track_block(&mut r).is_err());
+    }
+
+    #[test]
+    fn no_device_messages_say_what_to_do() {
+        assert!(no_ready_device_message(&[]).contains("enable USB debugging"));
+        let m = no_ready_device_message(&[("R58M".into(), "unauthorized".into())]);
+        assert!(m.contains("accept the prompt"), "{m}");
+        let m = no_ready_device_message(&[("x".into(), "offline".into())]);
+        assert!(m.contains("x (offline)"), "{m}");
+    }
+
+    /// Ready devices and their reverse rules (plain `adb reverse --list`
+    /// fails once two devices are attached).
+    fn reverse_lists() -> Vec<(String, String)> {
+        let out = Command::new("adb").arg("devices").output().unwrap();
+        parse_device_list(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .filter(|(_, st)| st == "device")
+            .map(|(serial, _)| {
+                let out = Command::new("adb")
+                    .args(["-s", &serial, "reverse", "--list"])
+                    .output()
+                    .unwrap();
+                (serial, String::from_utf8_lossy(&out.stdout).into_owned())
+            })
+            .collect()
+    }
+
+    fn reverse_list() -> String {
+        reverse_lists().into_iter().map(|(_, l)| l).collect()
+    }
+
+    /// G4 on real devices: with two adb devices attached (e.g. the tablet
+    /// over USB and over Wi-Fi via `adb tcpip` + `adb connect`), every
+    /// device gets the rule.
+    #[tokio::test]
+    #[ignore = "needs two Android devices on adb"]
+    async fn rule_is_set_on_every_device() {
+        if std::env::var("PENFLOW_ADB_DEVICE_TEST").ok().as_deref() != Some("1") {
+            eprintln!("skipped: set PENFLOW_ADB_DEVICE_TEST=1");
+            return;
+        }
+        let before = reverse_lists();
+        assert!(before.len() >= 2, "attach two devices first: {before:?}");
+        let name = format!("penflowmulti{}", std::process::id());
+        let t = AdbLocalAbstractTransport::bind(name.clone()).await.unwrap();
+        for (serial, list) in reverse_lists() {
+            assert!(list.contains(&name), "{serial} has no rule: {list}");
+        }
+        t.shutdown().await.unwrap();
+        for (serial, list) in reverse_lists() {
+            assert!(!list.contains(&name), "{serial} kept the rule: {list}");
+        }
+    }
+
+    /// G3 on a real device: `adb reconnect` drops every reverse rule, like
+    /// a replug. The transport must put its rule back on its own.
+    /// Needs one tablet on USB: PENFLOW_ADB_DEVICE_TEST=1 cargo test -p
+    /// penflow-transport -- --ignored --nocapture reconnect
+    #[tokio::test]
+    #[ignore = "needs an Android device on adb"]
+    async fn rule_comes_back_after_device_reconnects() {
+        if std::env::var("PENFLOW_ADB_DEVICE_TEST").ok().as_deref() != Some("1") {
+            eprintln!("skipped: set PENFLOW_ADB_DEVICE_TEST=1");
+            return;
+        }
+        let name = format!("penflowtest{}", std::process::id());
+        let t = AdbLocalAbstractTransport::bind(name.clone()).await.unwrap();
+        assert!(reverse_list().contains(&name), "rule missing after bind");
+
+        // Prefer a USB device (serials without host:port).
+        let lists = reverse_lists();
+        let serial = lists
+            .iter()
+            .map(|(s, _)| s)
+            .find(|s| !s.contains(':'))
+            .unwrap_or(&lists[0].0);
+        let serial = serial.clone();
+        let list_of = |serial: &str| -> String {
+            reverse_lists()
+                .into_iter()
+                .filter(|(s, _)| s == serial)
+                .map(|(_, l)| l)
+                .collect()
+        };
+        // A rule nobody re-applies: proves the reconnect really wiped the
+        // rules (ours comes back too fast to observe the gap).
+        let control = format!("{name}control");
+        run_adb(
+            "adb",
+            &[
+                "-s",
+                &serial,
+                "reverse",
+                &format!("localabstract:{control}"),
+                "tcp:9",
+            ],
+        )
+        .unwrap();
+        assert!(list_of(&serial).contains(&control));
+
+        let out = Command::new("adb")
+            .args(["-s", &serial, "reconnect"])
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&out.stdout).trim());
+        let start = std::time::Instant::now();
+        loop {
+            let l = list_of(&serial);
+            if !l.contains(&control) && l.contains(&name) {
+                eprintln!("control rule gone, ours back after {:?}", start.elapsed());
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "30 s after reconnect: control gone = {}, ours present = {}; list: {l}",
+                !l.contains(&control),
+                l.contains(&name)
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        t.shutdown().await.unwrap();
+        assert!(
+            !reverse_list().contains(&name),
+            "rule left behind after shutdown"
+        );
     }
 }
