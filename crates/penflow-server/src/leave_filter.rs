@@ -5,8 +5,10 @@
 //! it as `leave` (phase 4), so every stroke reached Windows as "pen left
 //! proximity" followed by a brand-new pen arriving with the tip already down.
 //! Recorded on a MovinkPad Pro 14: 37 of 37 strokes, with the leave and the
-//! down carrying the *same* Android timestamp. In the test VM, Krita with
-//! VMulti drew none of a scripted sequence of such strokes (issue #48).
+//! down carrying the *same* Android timestamp. Whether this is what makes
+//! Krita drop strokes (issue #48) is not established: Krita 5.1.4 in the
+//! test VM (software rendering, Windows Ink) drew every stroke of that
+//! recording with or without this filter.
 //!
 //! The fixed client filters this itself, but users who update only the PC
 //! side keep the old client, so the server filters too: a `leave` is held for
