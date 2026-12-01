@@ -33,6 +33,8 @@ object Protocol {
     const val MSG_PEN_EVENT: Byte = 0x82.toByte()
     const val MSG_TOUCH_EVENT: Byte = 0x83.toByte()
     const val MSG_TIME_SYNC_REQ: Byte = 0x84.toByte()
+    /** Ask the PC for a keyframe (empty payload). Every PC version handles it. */
+    const val MSG_REQUEST_IDR: Byte = 0x85.toByte()
     const val MSG_ANDROID_GOODBYE: Byte = 0xFF.toByte()
 
     // Codec ids in HELLO_PC.codec

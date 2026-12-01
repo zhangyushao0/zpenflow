@@ -35,6 +35,17 @@ pub struct HeadlessOptions {
     pub disable_touch: bool,
     /// `127.0.0.1:0` for an ephemeral port.
     pub bind: String,
+    /// `None`: screen-off session (input only). `Some`: a full session that
+    /// captures `monitor` and streams it (needs a GPU with an encoder).
+    pub video: Option<VideoOptions>,
+}
+
+/// Stream settings for a session with video.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoOptions {
+    pub codec: penflow_core::encoder::Codec,
+    pub fps: u32,
+    pub bitrate_bps: u32,
 }
 
 /// A running session.
@@ -66,8 +77,8 @@ pub fn fake_monitor(x: i32, y: i32, w: u32, h: u32) -> MonitorInfo {
     }
 }
 
-/// Bind the transport and start one screen-off session (input only; no
-/// capture, encoder or VDD).
+/// Bind the transport and start one session: screen-off (input only; no
+/// capture, encoder or VDD) unless `opts.video` asks for streaming.
 pub async fn start(opts: HeadlessOptions) -> std::io::Result<Headless> {
     let transport = TcpTransport::bind(&opts.bind).await?;
     let addr = transport.local_addr()?;
@@ -77,9 +88,9 @@ pub async fn start(opts: HeadlessOptions) -> std::io::Result<Headless> {
             Ok(InputInjector::with_sink(backend, make()))
         }))),
     };
-    let cfg = SessionConfig {
+    let mut cfg = SessionConfig {
         monitor: opts.monitor,
-        screen_off: true,
+        screen_off: opts.video.is_none(),
         hud_enabled: false,
         disable_touch: opts.disable_touch,
         pen_profile: opts.profile,
@@ -87,6 +98,11 @@ pub async fn start(opts: HeadlessOptions) -> std::io::Result<Headless> {
         input_trace: opts.input_trace,
         ..SessionConfig::default()
     };
+    if let Some(v) = opts.video {
+        cfg.codec = v.codec;
+        cfg.fps = v.fps;
+        cfg.bitrate_bps = v.bitrate_bps;
+    }
     let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(16);
     let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
     let transport: Arc<dyn Transport> = Arc::new(transport);

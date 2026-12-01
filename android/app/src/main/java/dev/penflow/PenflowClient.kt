@@ -260,6 +260,14 @@ class PenflowClient(
                     VideoDecoder(
                         hello.width, hello.height, hello.fps, hello.codec, surface, csd0!!,
                         onDecoded = { framePtsNs, decodedNs -> onDecoderFrameDone(framePtsNs, decodedNs) },
+                        onNeedKeyframe = { requestKeyframe(out) },
+                        onFatal = { reason ->
+                            // Ending the session closes the socket; the
+                            // reconnect loop then starts over with a new
+                            // decoder and a keyframe.
+                            Log.w(TAG, "ending session after decoder failure: $reason")
+                            try { socket?.close() } catch (_: Throwable) {}
+                        },
                     ).also {
                         it.start()
                         decoder = it
@@ -386,6 +394,27 @@ class PenflowClient(
         while (true) {
             sendOneSync(out)
             kotlinx.coroutines.delay(1000)
+        }
+    }
+
+    @Volatile
+    private var lastKeyframeRequestNs = 0L
+
+    /** Ask the PC for a keyframe, at most every 500 ms (the decoder asks
+     *  once per loss, but a burst of losses must not flood the link). */
+    private fun requestKeyframe(out: DataOutputStream) {
+        val now = System.nanoTime()
+        if (now - lastKeyframeRequestNs < 500_000_000L) return
+        lastKeyframeRequestNs = now
+        scope.launch {
+            try {
+                sendMutex.withLock {
+                    Protocol.sendMsg(out, Protocol.MSG_REQUEST_IDR, ByteArray(0))
+                }
+                Log.i(TAG, "requested a keyframe")
+            } catch (t: Throwable) {
+                Log.w(TAG, "keyframe request failed: ${t.message}")
+            }
         }
     }
 
