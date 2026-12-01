@@ -94,6 +94,21 @@ jobs:
         working-directory: apps/penflow-gui
         run: cargo tauri build --bundles msi
 
+      - name: Check the GUI needs no VC++ runtime
+        # A fresh Windows has no VC++ redistributable. v0.2.0's first build
+        # imported VCRUNTIME140(_1).dll and failed to start there. The C
+        # runtime is linked statically (.cargo/config.toml); fail the
+        # release if anything brings the DLLs back.
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
+          $deps = & $dumpbin.FullName /nologo /dependents target/release/penflow-gui.exe
+          $bad = $deps | Select-String -Pattern 'VCRUNTIME|MSVCP' | ForEach-Object { $_.Line.Trim() }
+          if ($bad) { throw "penflow-gui.exe needs the VC++ runtime: $($bad -join ', ')" }
+          Write-Host "penflow-gui.exe has no VC++ runtime imports"
+
       - name: Locate MSI
         id: msi
         shell: pwsh
