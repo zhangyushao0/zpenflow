@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=penflow_harness
+X-Python-2-Compatible=false
+Name=Penflow test harness
+Comment=Opens a blank canvas and answers export/clear commands from C:\penflow\krita-cmd.txt

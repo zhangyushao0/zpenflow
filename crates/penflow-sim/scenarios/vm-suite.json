@@ -1,0 +1,110 @@
+[
+  {
+    "name": "issue49-middle-leave",
+    "script": "issue49-middle-button-leave.json",
+    "binds": [
+      "1=mouse:middle"
+    ],
+    "expect": {
+      "held": [],
+      "no": [
+        "r_down",
+        "context_menu"
+      ]
+    }
+  },
+  {
+    "name": "issue49-unplug",
+    "script": "issue49-unplug-while-held.json",
+    "binds": [
+      "1=mouse:middle"
+    ],
+    "expect": {
+      "held": []
+    }
+  },
+  {
+    "name": "issue49-unplug-ctrl",
+    "script": "issue49-unplug-while-held.json",
+    "binds": [
+      "1=hold:ctrl"
+    ],
+    "expect": {
+      "held": []
+    }
+  },
+  {
+    "name": "issue50-barrel-none",
+    "script": "issue50-barrel-hold-tap.json",
+    "binds": [
+      "1=none"
+    ],
+    "expect": {
+      "held": [],
+      "no": [
+        "r_down",
+        "context_menu"
+      ]
+    }
+  },
+  {
+    "name": "issue50-barrel-default",
+    "script": "issue50-barrel-hold-tap.json",
+    "binds": [],
+    "expect": {
+      "held": [],
+      "no": [
+        "r_down",
+        "context_menu"
+      ]
+    }
+  },
+  {
+    "name": "issue48-short-strokes",
+    "script": "issue48-quick-short-strokes.json",
+    "binds": [],
+    "expect": {
+      "held": [],
+      "pointer_downs": 4
+    }
+  },
+  {
+    "name": "issue50-oldclient-barrel-none",
+    "script": "issue50-barrel-hold-tap-oldclient.json",
+    "binds": [
+      "1=none"
+    ],
+    "client_version": 0,
+    "expect": {
+      "held": [],
+      "no": [
+        "r_down",
+        "context_menu"
+      ]
+    }
+  },
+  {
+    "name": "issue50-oldclient-barrel-default",
+    "script": "issue50-barrel-hold-tap-oldclient.json",
+    "binds": [],
+    "client_version": 0,
+    "expect": {
+      "held": [],
+      "no": [
+        "r_down",
+        "context_menu"
+      ]
+    }
+  },
+  {
+    "name": "issue49-oldclient-middle",
+    "script": "issue50-barrel-hold-tap-oldclient.json",
+    "binds": [
+      "1=mouse:middle"
+    ],
+    "client_version": 0,
+    "expect": {
+      "held": []
+    }
+  }
+]

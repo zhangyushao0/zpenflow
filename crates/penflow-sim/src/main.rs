@@ -12,7 +12,9 @@
 //!
 //! penflow-sim drive <host:port> <script.json | trace.jsonl> [--realtime] [--client-version N]
 //!     Connect a fake tablet to a running session and play a JSON scenario
-//!     script or a recorded trace (--realtime keeps the trace's timing).
+//!     script or a recorded trace (--realtime keeps the trace's timing,
+//!     starting at its first frame; silences longer than --max-gap-ms,
+//!     default 250, are shortened to it; 0 keeps them).
 //! ```
 //!
 //! Binding specs: see `penflow_sim::profile` (`1=mouse:middle`,
@@ -29,9 +31,9 @@ use penflow_sim::{describe, profile, replay, script, still_held, trace};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  penflow-sim replay <trace.jsonl> [--synthetic] [--no-touch] [--bind SLOT=SPEC]...\n  \
+        "usage:\n  penflow-sim replay <trace.jsonl> [--synthetic] [--no-touch] [--client-version N] [--bind SLOT=SPEC]...\n  \
          penflow-sim serve [--port N] [--live] [--synthetic] [--trace out.jsonl] [--bind SLOT=SPEC]...\n  \
-         penflow-sim drive <host:port> <script.json|trace.jsonl> [--realtime] [--client-version N]"
+         penflow-sim drive <host:port> <script.json|trace.jsonl> [--realtime] [--max-gap-ms N] [--client-version N]"
     );
     std::process::exit(2)
 }
@@ -46,7 +48,12 @@ struct Args {
     port: u16,
     trace: Option<PathBuf>,
     client_version: u8,
+    /// `--realtime` playback shortens silences longer than this.
+    max_gap: Option<Duration>,
 }
+
+/// Default for `--max-gap-ms` (0 = keep every silence as recorded).
+const DEFAULT_MAX_GAP_MS: u64 = 250;
 
 fn parse_args(raw: &[String]) -> Args {
     let mut a = Args {
@@ -59,6 +66,7 @@ fn parse_args(raw: &[String]) -> Args {
         port: 0,
         trace: None,
         client_version: penflow_protocol::CLIENT_PROTOCOL_REAL_LEAVE,
+        max_gap: Some(Duration::from_millis(DEFAULT_MAX_GAP_MS)),
     };
     let mut it = raw.iter();
     while let Some(s) = it.next() {
@@ -75,6 +83,13 @@ fn parse_args(raw: &[String]) -> Args {
                     .unwrap_or_else(|| usage())
             }
             "--trace" => a.trace = Some(it.next().unwrap_or_else(|| usage()).into()),
+            "--max-gap-ms" => {
+                let ms: u64 = it
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or_else(|| usage());
+                a.max_gap = (ms > 0).then(|| Duration::from_millis(ms));
+            }
             "--client-version" => {
                 a.client_version = it
                     .next()
@@ -127,7 +142,8 @@ fn cmd_replay(a: &Args, prof: penflow_core::inject::binding::PenButtonProfile) -
             return 1;
         }
     };
-    let r = match replay::replay_offline(&t, prof, backend(a), a.no_touch) {
+    let release_on_leave = a.client_version >= penflow_protocol::CLIENT_PROTOCOL_REAL_LEAVE;
+    let r = match replay::replay_offline_as(&t, prof, backend(a), a.no_touch, release_on_leave) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -252,7 +268,7 @@ async fn cmd_drive(a: &Args) -> i32 {
         }
     } else {
         match trace::parse(&text) {
-            Ok(t) => play_trace(tablet, &t, a.realtime).await,
+            Ok(t) => play_trace(tablet, &t, a.realtime, a.max_gap).await,
             Err(e) => {
                 eprintln!("{e}");
                 return 1;
@@ -272,11 +288,12 @@ async fn play_trace(
     mut tablet: FakeTablet,
     t: &trace::Trace,
     realtime: bool,
+    max_gap: Option<Duration>,
 ) -> std::io::Result<()> {
     let start = std::time::Instant::now();
-    for f in &t.frames {
+    let due = playback_schedule(t, max_gap);
+    for (f, due) in t.frames.iter().zip(due) {
         if realtime {
-            let due = Duration::from_micros(f.t_us);
             if let Some(wait) = due.checked_sub(start.elapsed()) {
                 tokio::time::sleep(wait).await;
             }
@@ -285,4 +302,64 @@ async fn play_trace(
     }
     tablet.drop_connection().await;
     Ok(())
+}
+
+/// When each frame is sent, relative to the start of playback: the first
+/// frame right away, then the recorded spacing, except that a silence
+/// longer than `max_gap` (nothing sent: pen out of range, a pause) is
+/// shortened to `max_gap`. Hover and stroke frames arrive every few ms,
+/// so their timing is untouched.
+fn playback_schedule(t: &trace::Trace, max_gap: Option<Duration>) -> Vec<Duration> {
+    let mut out = Vec::with_capacity(t.frames.len());
+    let mut at = Duration::ZERO;
+    let mut prev = t.frames.first().map(|f| f.t_us);
+    for f in &t.frames {
+        let gap = Duration::from_micros(f.t_us.saturating_sub(prev.unwrap_or(f.t_us)));
+        at += match max_gap {
+            Some(m) => gap.min(m),
+            None => gap,
+        };
+        out.push(at);
+        prev = Some(f.t_us);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trace_at(ms: &[u64]) -> trace::Trace {
+        let mut text = String::from(
+            r#"{"penflow_trace": 1, "tablet": [2880, 1800], "target": [0, 0, 2560, 1440, 0], "vscreen": [0, 0, 2560, 1440]}"#,
+        );
+        for m in ms {
+            text.push_str(&format!(
+                "\n{{\"t_us\": {}, \"id\": 130, \"hex\": \"00\"}}",
+                m * 1000
+            ));
+        }
+        trace::parse(&text).unwrap()
+    }
+
+    #[test]
+    fn playback_starts_at_the_first_frame_and_shortens_silences() {
+        // Recorded traces start ~56 s in; a 5 s pause sits between strokes.
+        let t = trace_at(&[56_000, 56_008, 61_008, 61_016]);
+        let ms: Vec<u128> = playback_schedule(&t, Some(Duration::from_millis(250)))
+            .iter()
+            .map(|d| d.as_millis())
+            .collect();
+        assert_eq!(ms, vec![0, 8, 258, 266]);
+    }
+
+    #[test]
+    fn no_max_gap_keeps_the_recorded_spacing() {
+        let t = trace_at(&[56_000, 56_008, 61_008]);
+        let ms: Vec<u128> = playback_schedule(&t, None)
+            .iter()
+            .map(|d| d.as_millis())
+            .collect();
+        assert_eq!(ms, vec![0, 8, 5008]);
+    }
 }
