@@ -52,10 +52,24 @@ pub fn replay_offline(
     backend: PenBackendKind,
     disable_touch: bool,
 ) -> Result<Replay, String> {
+    replay_offline_as(trace, profile, backend, disable_touch, false)
+}
+
+/// Like [`replay_offline`], for a client that announced a protocol version:
+/// `release_on_leave` is what the live session sets for it
+/// (`protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE`).
+pub fn replay_offline_as(
+    trace: &Trace,
+    profile: PenButtonProfile,
+    backend: PenBackendKind,
+    disable_touch: bool,
+    release_on_leave: bool,
+) -> Result<Replay, String> {
     let coords = transform_for(trace);
     let rec = RecordingSink::new();
     let mut inj = InputInjector::with_sink(backend, Box::new(rec.clone()));
     inj.set_pen_profile(profile);
+    inj.set_release_bindings_on_leave(release_on_leave);
     rec.take();
 
     let mut steps = Vec::with_capacity(trace.frames.len());
