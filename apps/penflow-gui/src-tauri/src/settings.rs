@@ -240,9 +240,12 @@ pub fn settings_path() -> PathBuf {
     base.join("Penflow").join("settings.json")
 }
 
-/// Load settings from disk. Missing file or parse failure → defaults
-/// (logged, never fatal — we don't want a corrupt settings file to keep
-/// the user from launching the GUI).
+/// Load settings from disk. A missing file gives defaults. A file that
+/// doesn't fully parse (hand edit, or a setting written by a newer version
+/// after a downgrade) keeps every field that still parses; only the
+/// others fall back to defaults. The original file is copied aside first,
+/// because the next save overwrites it. Never fatal: a bad settings file
+/// must not keep the GUI from starting.
 pub fn load() -> Settings {
     let path = settings_path();
     let bytes = match std::fs::read(&path) {
@@ -259,15 +262,85 @@ pub fn load() -> Settings {
             return Settings::default();
         }
     };
-    match serde_json::from_slice::<Settings>(&bytes) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "[settings] parse {} failed: {e}; using defaults",
-                path.display()
-            );
-            Settings::default()
+    let parsed = parse_lenient(&bytes);
+    if parsed.clean {
+        return parsed.settings;
+    }
+    let backup = path.with_extension(format!(
+        "{}.bad.json",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ));
+    match std::fs::copy(&path, &backup) {
+        Ok(_) => eprintln!("[settings] kept the original as {}", backup.display()),
+        Err(e) => eprintln!("[settings] could not back up {}: {e}", path.display()),
+    }
+    if parsed.reset.is_empty() {
+        eprintln!(
+            "[settings] {} is not valid JSON; using defaults",
+            path.display()
+        );
+    } else {
+        eprintln!(
+            "[settings] {}: reset to defaults: {}",
+            path.display(),
+            parsed.reset.join(", ")
+        );
+    }
+    parsed.settings
+}
+
+/// Result of [`parse_lenient`].
+#[derive(Debug)]
+pub struct Parsed {
+    pub settings: Settings,
+    /// True if the file parsed as is.
+    pub clean: bool,
+    /// Top-level fields whose stored value was rejected (empty when the
+    /// file wasn't a JSON object at all).
+    pub reset: Vec<String>,
+}
+
+/// Parse settings, keeping every top-level field that deserializes and
+/// falling back to the default for the ones that don't.
+pub fn parse_lenient(bytes: &[u8]) -> Parsed {
+    if let Ok(settings) = serde_json::from_slice::<Settings>(bytes) {
+        return Parsed {
+            settings,
+            clean: true,
+            reset: Vec::new(),
+        };
+    }
+    let Ok(serde_json::Value::Object(stored)) = serde_json::from_slice::<serde_json::Value>(bytes)
+    else {
+        return Parsed {
+            settings: Settings::default(),
+            clean: false,
+            reset: Vec::new(),
+        };
+    };
+    let mut merged = match serde_json::to_value(Settings::default()) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    let mut reset = Vec::new();
+    for (key, value) in stored {
+        let mut candidate = merged.clone();
+        candidate.insert(key.clone(), value);
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(candidate.clone())).is_ok()
+        {
+            merged = candidate;
+        } else {
+            reset.push(key);
         }
+    }
+    let settings = serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default();
+    Parsed {
+        settings,
+        clean: false,
+        reset,
     }
 }
 
@@ -400,5 +473,38 @@ mod tests {
         .validate()
         .expect_err("odd width should be rejected");
         assert!(err.contains("even"));
+    }
+
+    #[test]
+    fn a_bad_field_only_resets_that_field() {
+        // A binding kind this version doesn't know (e.g. written by a newer
+        // one), next to settings that are fine.
+        let json = br#"{
+            "fps": 90,
+            "codec": "h264",
+            "screen_off": true,
+            "bindings": { "button_0": { "kind": "something_new" } }
+        }"#;
+        let p = parse_lenient(json);
+        assert!(!p.clean);
+        assert_eq!(p.reset, vec!["bindings".to_string()]);
+        assert_eq!(p.settings.fps, 90);
+        assert!(p.settings.screen_off);
+        assert!(matches!(p.settings.codec, SettingsCodec::H264));
+    }
+
+    #[test]
+    fn valid_settings_parse_cleanly() {
+        let json = serde_json::to_vec(&Settings::default()).unwrap();
+        let p = parse_lenient(&json);
+        assert!(p.clean && p.reset.is_empty());
+    }
+
+    #[test]
+    fn not_json_gives_defaults() {
+        let p = parse_lenient(b"{ this is not json");
+        assert!(!p.clean);
+        assert!(p.reset.is_empty());
+        assert_eq!(p.settings.fps, Settings::default().fps);
     }
 }
