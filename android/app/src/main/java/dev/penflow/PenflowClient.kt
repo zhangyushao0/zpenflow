@@ -53,7 +53,21 @@ class PenflowClient(
     @Volatile private var sessionLive = false
     private var socket: LocalSocket? = null
     private var output: DataOutputStream? = null
-    private var decoder: VideoDecoder? = null
+    /** The session's decoder. Null in screen-off sessions and while the
+     *  tablet's screen is off (no surface to render to). Swapped under
+     *  [decoderLock] so a frame is never fed to a decoder being stopped. */
+    @Volatile private var decoder: VideoDecoder? = null
+    private val decoderLock = Any()
+    /** What a new decoder for the current session needs; null in screen-off
+     *  sessions. Kept so the decoder can be recreated when the surface
+     *  comes back after the tablet's screen was off. */
+    private class VideoParams(
+        val width: Int, val height: Int, val fps: Int, val codec: Byte,
+        val csd0: ByteArray, val out: DataOutputStream,
+    )
+    @Volatile private var videoParams: VideoParams? = null
+    /** Pending [disconnectAfter]. */
+    private var idleDisconnectJob: Job? = null
     private val sendMutex = Mutex()
 
     private var connectJob: Job? = null
@@ -167,8 +181,11 @@ class PenflowClient(
         try { socket?.close() } catch (_: Throwable) {}
         socket = null
         output = null
-        decoder?.stop()
-        decoder = null
+        synchronized(decoderLock) {
+            videoParams = null
+            decoder?.stop()
+            decoder = null
+        }
     }
 
     private suspend fun handshakeAndPump(
@@ -237,25 +254,19 @@ class PenflowClient(
                 }
 
                 // 4. start the decoder, unless screen_off (no video coming).
-                val dec: VideoDecoder? = if (screenOff) {
+                //    Without a surface (the session came up while the
+                //    tablet's screen is off) it is created once the surface
+                //    is back (onSurfaceReady).
+                if (screenOff) {
                     Log.i(TAG, "screen_off — skipping decoder, panel is input-only")
-                    null
                 } else {
+                    val params = VideoParams(hello.width, hello.height, hello.fps, hello.codec, csd0!!, out)
+                    videoParams = params
                     val surface = waitForSurface()
-                    VideoDecoder(
-                        hello.width, hello.height, hello.fps, hello.codec, surface, csd0!!,
-                        onDecoded = { presentationTimeUs, decodedNs -> onDecoderFrameDone(presentationTimeUs, decodedNs) },
-                        onNeedKeyframe = { requestKeyframe(out) },
-                        onFatal = { reason ->
-                            // Ending the session closes the socket; the
-                            // reconnect loop then starts over with a new
-                            // decoder and a keyframe.
-                            Log.w(TAG, "ending session after decoder failure: $reason")
-                            try { socket?.close() } catch (_: Throwable) {}
-                        },
-                    ).also {
-                        it.start()
-                        decoder = it
+                    if (surface == null) {
+                        Log.i(TAG, "no surface yet; the decoder starts when it appears")
+                    } else {
+                        synchronized(decoderLock) { decoder = makeDecoder(params, surface) }
                     }
                 }
                 // Anything queued before this session (e.g. strokes drawn
@@ -274,7 +285,7 @@ class PenflowClient(
                     // EOF / socket errors end the session (the reconnect
                     // loop takes over); they must not escape the coroutine.
                     try {
-                        readLoop(input, dec)
+                        readLoop(input)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (t: Throwable) {
@@ -299,27 +310,102 @@ class PenflowClient(
                 rJob.join()
     }
 
-    private suspend fun waitForSurface(): Surface {
+    private suspend fun waitForSurface(): Surface? {
         // Spin until the SurfaceView has produced a surface. This usually
-        // resolves in a few frames; the activity creates it eagerly.
+        // resolves in a few frames; the activity creates it eagerly. None
+        // within 5 s: the tablet's screen is off.
         for (i in 0 until 200) {
             val s = surfaceProvider()
             if (s != null && s.isValid) return s
             kotlinx.coroutines.delay(25)
         }
-        error("timed out waiting for output Surface")
+        return null
     }
 
-    private suspend fun readLoop(input: DataInputStream, dec: VideoDecoder?) {
+    private fun makeDecoder(p: VideoParams, surface: Surface): VideoDecoder =
+        VideoDecoder(
+            p.width, p.height, p.fps, p.codec, surface, p.csd0,
+            onDecoded = { presentationTimeUs, decodedNs -> onDecoderFrameDone(presentationTimeUs, decodedNs) },
+            onNeedKeyframe = { requestKeyframe(p.out) },
+            onFatal = { reason ->
+                // Ending the session closes the socket; the
+                // reconnect loop then starts over with a new
+                // decoder and a keyframe.
+                Log.w(TAG, "ending session after decoder failure: $reason")
+                try { socket?.close() } catch (_: Throwable) {}
+            },
+        ).also { it.start() }
+
+    /** The video surface is gone (the tablet's screen turned off). Stop the
+     *  decoder but keep the session; video arriving meanwhile is dropped. */
+    fun onSurfaceLost() {
+        synchronized(decoderLock) {
+            decoder?.let {
+                Log.i(TAG, "surface gone; pausing video")
+                it.stop()
+            }
+            decoder = null
+        }
+    }
+
+    /** The video surface is back: restart the decoder for the running
+     *  session and ask the PC for a keyframe to start from. */
+    fun onSurfaceReady(surface: Surface) {
+        val p = videoParams ?: return
+        scope.launch {
+            val started = synchronized(decoderLock) {
+                if (decoder != null || videoParams !== p || !sessionLive) {
+                    false
+                } else {
+                    decoder = try {
+                        makeDecoder(p, surface)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "restarting the decoder failed: $t")
+                        null
+                    }
+                    decoder != null
+                }
+            }
+            if (started) {
+                Log.i(TAG, "surface back; video resumed")
+                lastKeyframeRequestNs = 0
+                requestKeyframe(p.out)
+            }
+        }
+    }
+
+    /** True from [connect] until [disconnect]. */
+    val isRunning: Boolean get() = !stopRequested && connectJob?.isActive == true
+
+    /** Disconnect after [delayMs] unless [cancelPendingDisconnect] comes
+     *  first. Used while the tablet's screen is off: a short sleep keeps
+     *  the session (and the PC's virtual display, so windows stay put). */
+    fun disconnectAfter(delayMs: Long) {
+        idleDisconnectJob?.cancel()
+        idleDisconnectJob = scope.launch {
+            kotlinx.coroutines.delay(delayMs)
+            Log.i(TAG, "screen off for ${delayMs / 1000} s; disconnecting")
+            disconnect()
+        }
+    }
+
+    fun cancelPendingDisconnect() {
+        idleDisconnectJob?.cancel()
+        idleDisconnectJob = null
+    }
+
+    private suspend fun readLoop(input: DataInputStream) {
         while (true) {
             val (type, payload) = Protocol.recvMsg(input)
             when (type) {
                 Protocol.MSG_VIDEO_FRAME -> {
-                    if (dec == null) {
+                    if (videoParams == null) {
                         // No decoder in screen_off mode; protocol drift if hit.
                         Log.w(TAG, "VIDEO_FRAME arrived in screen_off mode; dropping (${payload.size} bytes)")
                         continue
                     }
+                    // The tablet's screen is off: nothing to render to.
+                    if (decoder == null) continue
                     val recvNs = System.nanoTime()
                     val header = Protocol.decodeVideoFrame(payload)
                     // Record sample BEFORE feeding the decoder — the codec
@@ -332,7 +418,9 @@ class PenflowClient(
                         )
                     }
                     val isKeyframe = (header.flags and Protocol.FRAME_FLAG_KEYFRAME) != 0
-                    dec.feed(header.ptsNs, header.coded, isKeyframe)
+                    synchronized(decoderLock) {
+                        decoder?.feed(header.ptsNs, header.coded, isKeyframe)
+                    }
                 }
                 Protocol.MSG_TELEMETRY -> {
                     hud?.recordServerTelemetry(Protocol.decodeTelemetry(payload))
@@ -466,6 +554,7 @@ class PenflowClient(
     }
 
     fun disconnect() {
+        cancelPendingDisconnect()
         stopRequested = true
         connectJob?.cancel()
         connectJob = null
