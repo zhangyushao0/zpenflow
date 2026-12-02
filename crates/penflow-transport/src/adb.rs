@@ -34,16 +34,23 @@ use std::time::Duration;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// Wrap `Command::new(...)` callers so every adb spawn is silent on
-/// Windows; on other platforms this is a no-op pass-through.
-#[cfg(windows)]
+/// Settings for every adb spawn: no console window on Windows, and
+/// `ADB_MDNS=0`.
+///
+/// By default the adb server starts mDNS discovery (for wireless
+/// debugging), which binds UDP on `0.0.0.0:5353`. On a fresh Windows
+/// that bind makes Windows Defender Firewall ask whether to allow adb on
+/// the network, the first time Penflow starts. Penflow only talks to the
+/// tablet over USB through `adb reverse`, so it needs no discovery. The
+/// variable is inherited by the server our `start-server` forks; a server
+/// another tool already started keeps its own settings.
 fn silent(cmd: &mut Command) -> &mut Command {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(CREATE_NO_WINDOW)
-}
-
-#[cfg(not(windows))]
-fn silent(cmd: &mut Command) -> &mut Command {
+    cmd.env("ADB_MDNS", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 
@@ -631,6 +638,18 @@ mod resolve_through_shim_tests {
 #[cfg(test)]
 mod device_tests {
     use super::*;
+
+    /// adb is always started without mDNS (no firewall prompt).
+    #[test]
+    fn adb_spawns_disable_mdns() {
+        let mut cmd = Command::new("adb");
+        silent(&mut cmd);
+        let mdns = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "ADB_MDNS")
+            .and_then(|(_, v)| v);
+        assert_eq!(mdns, Some(std::ffi::OsStr::new("0")));
+    }
 
     #[test]
     fn parses_adb_devices_output() {
