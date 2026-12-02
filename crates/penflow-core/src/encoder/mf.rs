@@ -20,7 +20,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use windows::core::{Interface, GUID, PWSTR};
+use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::VARIANT_TRUE;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
@@ -132,12 +132,7 @@ impl MfSession {
         // 1. Pick the right MFT for our adapter + codec (gate-1 vendor-ID
         //    match plus subtype filter so we get NVIDIA's H.264 MFT vs the
         //    HEVC one based on `cfg.codec`).
-        let activate = pick_mft_for_adapter(ctx.adapter_vendor_id, ctx.adapter_luid, cfg.codec)?;
-        let transform: IMFTransform = unsafe {
-            activate
-                .ActivateObject()
-                .api("IMFActivate::ActivateObject (encoder MFT)")?
-        };
+        let transform = create_encoder_mft(ctx.adapter_vendor_id, ctx.adapter_luid, cfg.codec)?;
 
         // 2. Async-unlock BEFORE anything else (gate-1 finding).
         let attrs = unsafe { transform.GetAttributes()? };
@@ -601,7 +596,7 @@ unsafe impl Send for SendShutdown {}
 
 // ----------------- helpers (mirror the gate-1 probe) -----------------
 
-/// Choose the hardware encoder MFT for `codec` on the capture adapter.
+/// Create the hardware encoder MFT for `codec` on the capture adapter.
 ///
 /// 1. `MFTEnum2` with `MFT_ENUM_ADAPTER_LUID` = the capture adapter: only
 ///    MFTs bound to that GPU. Plain `MFTEnumEx` lists hardware MFTs for the
@@ -611,19 +606,28 @@ unsafe impl Send for SendShutdown {}
 ///    DX12 AVC encoder, which then fails above ~1280x720).
 /// 2. `MFTEnumEx` (default adapter): the previous behaviour, kept as the
 ///    fallback.
+/// 3. When neither list has the adapter vendor's MFT: the vendor's MFT as
+///    registered, created from its CLSID. Some NVIDIA drivers on hybrid
+///    laptops register MFTs that neither enumeration returns, although
+///    creating them works (RTX 4060 Laptop, driver 32.0.16.1088, reported
+///    on PR #51).
 ///
-/// The adapter vendor's own MFT wins over any other, from either list (see
-/// [`choose_encoder`]). The bound list can hold only Microsoft's DX12
-/// encoders: in a Hyper-V GPU partition the NVIDIA MFTs aren't registered
-/// at all, and there the DX12 ones are the right choice.
-fn pick_mft_for_adapter(
+/// The adapter vendor's own MFT wins over any other (see
+/// [`choose_encoder`]). Only without one anywhere is another MFT used: in a
+/// Hyper-V GPU partition the NVIDIA MFTs aren't registered at all, and
+/// there Microsoft's DX12 encoders are the right choice.
+///
+/// `PENFLOW_MF_HIDE_LISTED_VENDOR=1` ignores the vendor's MFTs in both
+/// lists, to exercise step 3 on machines where enumeration works.
+fn create_encoder_mft(
     adapter_vendor_id: u32,
     adapter_luid: i64,
     codec: Codec,
-) -> EngineResult<IMFActivate> {
+) -> EngineResult<IMFTransform> {
     let target_tag = format!("VEN_{:04X}", adapter_vendor_id);
+    let hide_listed = std::env::var("PENFLOW_MF_HIDE_LISTED_VENDOR").is_ok_and(|v| v == "1");
     let vendor_match = |a: &IMFActivate| {
-        read_mft_vendor_id(a).is_some_and(|v| v.eq_ignore_ascii_case(&target_tag))
+        !hide_listed && read_mft_vendor_id(a).is_some_and(|v| v.eq_ignore_ascii_case(&target_tag))
     };
 
     let on_gpu = enum_hw_encoders(codec, Some(adapter_luid)).unwrap_or_else(|e| {
@@ -634,36 +638,176 @@ fn pick_mft_for_adapter(
         eprintln!("[mf] MFTEnumEx failed: {e:?}");
         Vec::new()
     });
-    let (pick, via) =
-        choose_encoder(&on_gpu, &default, vendor_match).ok_or(EngineError::NoCompatibleEncoder)?;
+    let picked = choose_encoder(&on_gpu, &default, vendor_match);
+    if !matches!(picked, Some((_, _, true))) {
+        match create_registered_vendor_mft(codec, &target_tag) {
+            Ok(Some((transform, name))) => {
+                eprintln!(
+                    "[mf] {codec:?} encoder: \"{name}\" ({target_tag}) created from its registration; \
+                     not listed by MFTEnum2 or MFTEnumEx (listed {} on the adapter, {} by default)",
+                    on_gpu.len(),
+                    default.len()
+                );
+                return Ok(transform);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("[mf] creating a registered {target_tag} {codec:?} encoder failed: {e}")
+            }
+        }
+    }
+    let (pick, via, _) = picked.ok_or(EngineError::NoCompatibleEncoder)?;
     log_pick(pick, codec, via, on_gpu.len(), default.len());
-    Ok(pick.clone())
+    unsafe { pick.ActivateObject() }.api("IMFActivate::ActivateObject (encoder MFT)")
 }
 
 /// Encoder preference: the adapter vendor's MFT bound to the capture
 /// adapter, then the vendor's MFT from the default-adapter list, then any
-/// MFT bound to the capture adapter, then anything at all.
+/// MFT bound to the capture adapter, then anything at all. The flag says
+/// whether the pick is the vendor's.
 fn choose_encoder<'a, T>(
     on_gpu: &'a [T],
     default: &'a [T],
     is_vendor: impl Fn(&T) -> bool,
-) -> Option<(&'a T, &'static str)> {
+) -> Option<(&'a T, &'static str, bool)> {
     on_gpu
         .iter()
         .find(|a| is_vendor(a))
-        .map(|a| (a, "adapter LUID, vendor match"))
+        .map(|a| (a, "adapter LUID, vendor match", true))
         .or_else(|| {
             default
                 .iter()
                 .find(|a| is_vendor(a))
-                .map(|a| (a, "default adapter, vendor match"))
+                .map(|a| (a, "default adapter, vendor match", true))
         })
-        .or_else(|| on_gpu.first().map(|a| (a, "adapter LUID, no vendor match")))
+        .or_else(|| {
+            on_gpu
+                .first()
+                .map(|a| (a, "adapter LUID, no vendor match", false))
+        })
         .or_else(|| {
             default
                 .first()
-                .map(|a| (a, "default adapter, no vendor match"))
+                .map(|a| (a, "default adapter, no vendor match", false))
         })
+}
+
+/// Video encoder category in the MF registry (`MFT_CATEGORY_VIDEO_ENCODER`).
+const VIDEO_ENCODER_CATEGORY_KEY: &str =
+    "MediaFoundation\\Transforms\\Categories\\f79eac7d-e545-4387-bdee-d647d7bde42a";
+
+/// CLSIDs registered in the video encoder category, from the registry.
+fn registered_video_encoders() -> EngineResult<Vec<GUID>> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ,
+    };
+    let path: Vec<u16> = VIDEO_ENCODER_CATEGORY_KEY
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut key = HKEY::default();
+    unsafe {
+        RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(path.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+    }
+    .ok()
+    .api("RegOpenKeyExW (MF video encoder category)")?;
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut name = [0u16; 64];
+        let mut len = name.len() as u32;
+        let r = unsafe {
+            RegEnumKeyExW(
+                key,
+                i,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if r.is_err() {
+            break;
+        }
+        i += 1;
+        let s = String::from_utf16_lossy(&name[..len as usize]);
+        if let Ok(g) = GUID::try_from(s.trim_matches(['{', '}'])) {
+            out.push(g);
+        }
+    }
+    let _ = unsafe { RegCloseKey(key) };
+    Ok(out)
+}
+
+/// The first registered encoder MFT from `vendor_tag` ("VEN_10DE") that
+/// outputs `codec`, created from its CLSID, with its name.
+fn create_registered_vendor_mft(
+    codec: Codec,
+    vendor_tag: &str,
+) -> EngineResult<Option<(IMFTransform, String)>> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    let subtype = match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+    };
+    for clsid in registered_video_encoders()? {
+        let mut name = PWSTR(ptr::null_mut());
+        let mut outputs: *mut MFT_REGISTER_TYPE_INFO = ptr::null_mut();
+        let mut n_outputs = 0u32;
+        let mut attrs: Option<IMFAttributes> = None;
+        let info = unsafe {
+            MFTGetInfo(
+                clsid,
+                Some(&mut name),
+                None,
+                None,
+                Some(&mut outputs),
+                Some(&mut n_outputs),
+                Some(&mut attrs),
+            )
+        };
+        let friendly = if name.0.is_null() {
+            format!("{clsid:?}")
+        } else {
+            let s = unsafe { name.to_string() }.unwrap_or_default();
+            unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
+            s
+        };
+        let produces = !outputs.is_null()
+            && unsafe { std::slice::from_raw_parts(outputs, n_outputs as usize) }
+                .iter()
+                .any(|t| t.guidMajorType == MFMediaType_Video && t.guidSubtype == subtype);
+        if !outputs.is_null() {
+            unsafe { CoTaskMemFree(Some(outputs as *const _)) };
+        }
+        if info.is_err() || !produces {
+            continue;
+        }
+        let vendor = attrs
+            .as_ref()
+            .and_then(|a| read_mft_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute));
+        if !vendor.is_some_and(|v| v.eq_ignore_ascii_case(vendor_tag)) {
+            continue;
+        }
+        // The session thread may not have entered COM yet (activation
+        // objects do that themselves). Already initialised is fine.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let transform: IMFTransform =
+            unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) }
+                .api("CoCreateInstance (registered encoder MFT)")?;
+        return Ok(Some((transform, friendly)));
+    }
+    Ok(None)
 }
 
 /// Hardware encoder MFTs producing `codec`. With `adapter_luid`, only those
@@ -732,7 +876,7 @@ fn read_mft_vendor_id(activate: &IMFActivate) -> Option<String> {
     read_mft_string(activate, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
 }
 
-fn read_mft_string(activate: &IMFActivate, key: &GUID) -> Option<String> {
+fn read_mft_string(activate: &IMFAttributes, key: &GUID) -> Option<String> {
     let mut p: PWSTR = PWSTR(ptr::null_mut());
     let mut len: u32 = 0;
     unsafe {
@@ -1042,17 +1186,20 @@ mod tests {
         let nv = |s: &&str| s.starts_with("nv");
         // Vendor MFT bound to the adapter beats everything.
         let got = choose_encoder(&["ms-dx12", "nv-bound"], &["nv-default"], nv);
-        assert_eq!(got.map(|(a, _)| *a), Some("nv-bound"));
+        assert_eq!(got.map(|(a, _, v)| (*a, v)), Some(("nv-bound", true)));
         // Only Microsoft's encoder bound to the adapter, vendor's listed by
         // default: take the vendor's (the old code's choice).
         let got = choose_encoder(&["ms-dx12"], &["ms-dx12", "nv-default"], nv);
-        assert_eq!(got.map(|(a, _)| *a), Some("nv-default"));
+        assert_eq!(got.map(|(a, _, v)| (*a, v)), Some(("nv-default", true)));
         // No vendor MFT anywhere (Hyper-V GPU partition): the bound one.
         let got = choose_encoder(&["ms-dx12-bound"], &["ms-dx12-default"], nv);
-        assert_eq!(got.map(|(a, _)| *a), Some("ms-dx12-bound"));
+        assert_eq!(got.map(|(a, _, v)| (*a, v)), Some(("ms-dx12-bound", false)));
         // Nothing bound: anything listed by default.
         let got = choose_encoder(&[], &["ms-dx12-default"], nv);
-        assert_eq!(got.map(|(a, _)| *a), Some("ms-dx12-default"));
+        assert_eq!(
+            got.map(|(a, _, v)| (*a, v)),
+            Some(("ms-dx12-default", false))
+        );
         assert!(choose_encoder::<&str>(&[], &[], nv).is_none());
     }
 
@@ -1329,10 +1476,9 @@ mod tests {
         ] {
             for (pname, profile) in profiles {
                 for level in [None, Some(51u32), Some(52), Some(60), Some(62)] {
-                    let activate =
-                        pick_mft_for_adapter(ctx.adapter_vendor_id, ctx.adapter_luid, Codec::H264)
+                    let transform =
+                        create_encoder_mft(ctx.adapter_vendor_id, ctx.adapter_luid, Codec::H264)
                             .unwrap();
-                    let transform: IMFTransform = unsafe { activate.ActivateObject().unwrap() };
                     let attrs = unsafe { transform.GetAttributes().unwrap() };
                     let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
                     let dev_mgr = create_dev_mgr(&ctx).unwrap();
