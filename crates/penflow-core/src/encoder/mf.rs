@@ -609,8 +609,13 @@ unsafe impl Send for SendShutdown {}
 ///    virtual display on the dGPU) it can miss the dGPU's encoder entirely
 ///    and we used to fall back to an unrelated MFT (PR #46: Microsoft's
 ///    DX12 AVC encoder, which then fails above ~1280x720).
-/// 2. `MFTEnumEx` (default adapter) with a vendor-ID match, then first
-///    entry: the previous behaviour, kept as the fallback.
+/// 2. `MFTEnumEx` (default adapter): the previous behaviour, kept as the
+///    fallback.
+///
+/// The adapter vendor's own MFT wins over any other, from either list (see
+/// [`choose_encoder`]). The bound list can hold only Microsoft's DX12
+/// encoders: in a Hyper-V GPU partition the NVIDIA MFTs aren't registered
+/// at all, and there the DX12 ones are the right choice.
 fn pick_mft_for_adapter(
     adapter_vendor_id: u32,
     adapter_luid: i64,
@@ -621,36 +626,44 @@ fn pick_mft_for_adapter(
         read_mft_vendor_id(a).is_some_and(|v| v.eq_ignore_ascii_case(&target_tag))
     };
 
-    match enum_hw_encoders(codec, Some(adapter_luid)) {
-        Ok(list) if !list.is_empty() => {
-            // Everything here runs on the right GPU; still prefer the
-            // adapter vendor's own MFT if several are listed.
-            let pick = list
-                .iter()
-                .find(|a| vendor_match(a))
-                .unwrap_or(&list[0])
-                .clone();
-            log_pick(&pick, codec, "adapter LUID", list.len());
-            return Ok(pick);
-        }
-        Ok(_) => eprintln!(
-            "[mf] no {codec:?} hardware encoder bound to adapter LUID 0x{adapter_luid:016x}; \
-             falling back to default-adapter enumeration"
-        ),
-        Err(e) => eprintln!(
-            "[mf] MFTEnum2 by adapter LUID failed ({e:?}); falling back to default-adapter enumeration"
-        ),
-    }
+    let on_gpu = enum_hw_encoders(codec, Some(adapter_luid)).unwrap_or_else(|e| {
+        eprintln!("[mf] MFTEnum2 by adapter LUID 0x{adapter_luid:016x} failed: {e:?}");
+        Vec::new()
+    });
+    let default = enum_hw_encoders(codec, None).unwrap_or_else(|e| {
+        eprintln!("[mf] MFTEnumEx failed: {e:?}");
+        Vec::new()
+    });
+    let (pick, via) =
+        choose_encoder(&on_gpu, &default, vendor_match).ok_or(EngineError::NoCompatibleEncoder)?;
+    log_pick(pick, codec, via, on_gpu.len(), default.len());
+    Ok(pick.clone())
+}
 
-    let list = enum_hw_encoders(codec, None)?;
-    let pick = list
+/// Encoder preference: the adapter vendor's MFT bound to the capture
+/// adapter, then the vendor's MFT from the default-adapter list, then any
+/// MFT bound to the capture adapter, then anything at all.
+fn choose_encoder<'a, T>(
+    on_gpu: &'a [T],
+    default: &'a [T],
+    is_vendor: impl Fn(&T) -> bool,
+) -> Option<(&'a T, &'static str)> {
+    on_gpu
         .iter()
-        .find(|a| vendor_match(a))
-        .or_else(|| list.first())
-        .cloned()
-        .ok_or(EngineError::NoCompatibleEncoder)?;
-    log_pick(&pick, codec, "default adapter", list.len());
-    Ok(pick)
+        .find(|a| is_vendor(a))
+        .map(|a| (a, "adapter LUID, vendor match"))
+        .or_else(|| {
+            default
+                .iter()
+                .find(|a| is_vendor(a))
+                .map(|a| (a, "default adapter, vendor match"))
+        })
+        .or_else(|| on_gpu.first().map(|a| (a, "adapter LUID, no vendor match")))
+        .or_else(|| {
+            default
+                .first()
+                .map(|a| (a, "default adapter, no vendor match"))
+        })
 }
 
 /// Hardware encoder MFTs producing `codec`. With `adapter_luid`, only those
@@ -707,9 +720,9 @@ fn enum_hw_encoders(codec: Codec, adapter_luid: Option<i64>) -> EngineResult<Vec
     Ok(out)
 }
 
-fn log_pick(a: &IMFActivate, codec: Codec, via: &str, candidates: usize) {
+fn log_pick(a: &IMFActivate, codec: Codec, via: &str, on_gpu: usize, default: usize) {
     eprintln!(
-        "[mf] {codec:?} encoder: \"{}\" ({}) via {via}, {candidates} candidate(s)",
+        "[mf] {codec:?} encoder: \"{}\" ({}) via {via}; listed {on_gpu} on the adapter, {default} by default",
         read_mft_string(a, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_else(|| "?".into()),
         read_mft_vendor_id(a).unwrap_or_else(|| "no vendor id".into()),
     );
@@ -1025,6 +1038,25 @@ mod tests {
     use crate::color::{create_bgra_keepalive_texture, ColorConverter};
 
     #[test]
+    fn encoder_choice_prefers_the_adapter_vendor() {
+        let nv = |s: &&str| s.starts_with("nv");
+        // Vendor MFT bound to the adapter beats everything.
+        let got = choose_encoder(&["ms-dx12", "nv-bound"], &["nv-default"], nv);
+        assert_eq!(got.map(|(a, _)| *a), Some("nv-bound"));
+        // Only Microsoft's encoder bound to the adapter, vendor's listed by
+        // default: take the vendor's (the old code's choice).
+        let got = choose_encoder(&["ms-dx12"], &["ms-dx12", "nv-default"], nv);
+        assert_eq!(got.map(|(a, _)| *a), Some("nv-default"));
+        // No vendor MFT anywhere (Hyper-V GPU partition): the bound one.
+        let got = choose_encoder(&["ms-dx12-bound"], &["ms-dx12-default"], nv);
+        assert_eq!(got.map(|(a, _)| *a), Some("ms-dx12-bound"));
+        // Nothing bound: anything listed by default.
+        let got = choose_encoder(&[], &["ms-dx12-default"], nv);
+        assert_eq!(got.map(|(a, _)| *a), Some("ms-dx12-default"));
+        assert!(choose_encoder::<&str>(&[], &[], nv).is_none());
+    }
+
+    #[test]
     fn stream_change_is_recognised_however_wrapped() {
         let raw = windows::core::Error::from(MF_E_TRANSFORM_STREAM_CHANGE);
         assert!(is_stream_change(&EngineError::Win32(raw.clone())));
@@ -1154,26 +1186,30 @@ mod tests {
     }
 
     /// On the GPU that owns the desktop, enumerating by its LUID must find a
-    /// hardware encoder for both codecs from that GPU's vendor (the path a
-    /// hybrid laptop needs, PR #46), and the software "Microsoft Basic
-    /// Render Driver" adapter must have none, proving the LUID filter is
-    /// actually applied.
+    /// hardware encoder (the path a hybrid laptop needs, PR #46), and the
+    /// software "Microsoft Basic Render Driver" adapter must have none,
+    /// proving the LUID filter is actually applied. On a physical GPU the
+    /// vendor's own MFTs are listed; in a Hyper-V GPU partition only
+    /// Microsoft's DX12 encoders are, so the vendor isn't asserted.
     #[test]
     #[ignore = "requires a GPU with hardware encoders; GitHub windows-latest VM has no GPU"]
     fn enumerates_encoders_by_adapter_luid() {
         ensure_mf_started().expect("mf");
         let ctx = D3d11Context::create_high_perf().expect("d3d11 ctx");
-        let tag = format!("VEN_{:04X}", ctx.adapter_vendor_id);
+        let mut bound = 0;
         for codec in [Codec::H264, Codec::Hevc] {
             let on_gpu = enum_hw_encoders(codec, Some(ctx.adapter_luid)).expect("MFTEnum2");
-            assert!(
-                on_gpu
-                    .iter()
-                    .any(|a| read_mft_vendor_id(a).is_some_and(|v| v.eq_ignore_ascii_case(&tag))),
-                "{codec:?}: no {tag} encoder bound to the high-perf adapter ({} listed)",
-                on_gpu.len()
-            );
+            let names: Vec<_> = on_gpu
+                .iter()
+                .map(|a| read_mft_string(a, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default())
+                .collect();
+            println!("{codec:?} on the high-perf adapter: {names:?}");
+            bound += on_gpu.len();
         }
+        assert!(
+            bound > 0,
+            "no hardware encoder bound to the high-perf adapter"
+        );
         let factory = crate::d3d11::create_dxgi_factory().expect("factory");
         let warp = (0..)
             .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
@@ -1294,7 +1330,8 @@ mod tests {
             for (pname, profile) in profiles {
                 for level in [None, Some(51u32), Some(52), Some(60), Some(62)] {
                     let activate =
-                        pick_mft_for_adapter(ctx.adapter_vendor_id, Codec::H264).unwrap();
+                        pick_mft_for_adapter(ctx.adapter_vendor_id, ctx.adapter_luid, Codec::H264)
+                            .unwrap();
                     let transform: IMFTransform = unsafe { activate.ActivateObject().unwrap() };
                     let attrs = unsafe { transform.GetAttributes().unwrap() };
                     let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
