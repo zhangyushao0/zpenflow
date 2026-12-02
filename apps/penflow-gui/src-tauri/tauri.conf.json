@@ -48,6 +48,7 @@
             "../../../installer/vdd-driver/mttvdd.cat":  "vdd/mttvdd.cat",
             "../../../installer/vdd-driver/devcon.exe":  "vdd/devcon.exe",
             "../../../tools/vdd/vdd_settings.xml":       "vdd/vdd_settings.xml",
+            "../../../tools/vdd/install-vdd.ps1":        "vdd/install-vdd.ps1",
             "../../../installer/adb/adb.exe":            "adb/adb.exe",
             "../../../installer/adb/AdbWinApi.dll":      "adb/AdbWinApi.dll",
             "../../../installer/adb/AdbWinUsbApi.dll":   "adb/AdbWinUsbApi.dll",
