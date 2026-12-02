@@ -738,10 +738,33 @@ pub fn helper_main(args: &[String]) -> ExitCode {
         // it spawns gets a fresh popup unless we set CREATE_NO_WINDOW.
         #[cfg(windows)]
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let mut cmd = std::process::Command::new(&devcon);
+        let mut cmd;
         if action == "install" {
-            cmd.args(["install", &inf_path.to_string_lossy(), "Root\\MttVDD"]);
+            // The bundled script installs the driver on an existing node
+            // or creates one, with the driver's signer trusted for the
+            // install only (see tools/vdd/install-vdd.ps1), as the MSI does.
+            let script = inf_path
+                .parent()
+                .map(|p| p.join("install-vdd.ps1"))
+                .unwrap_or_else(|| std::path::PathBuf::from("install-vdd.ps1"));
+            let powershell = std::env::var_os("SystemRoot")
+                .map(|r| {
+                    std::path::PathBuf::from(r)
+                        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+            log.append(&format!("install via {}", script.display()));
+            cmd = std::process::Command::new(powershell);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script.to_string_lossy(),
+            ]);
         } else {
+            cmd = std::process::Command::new(&devcon);
             // devcon remove takes the hardware ID, not the .inf path.
             cmd.args(["remove", "Root\\MttVDD"]);
         }

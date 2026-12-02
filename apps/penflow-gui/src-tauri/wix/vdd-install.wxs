@@ -79,14 +79,17 @@
              needs admin (Impersonate="no" + deferred → runs as SYSTEM,
              which is sufficient).
 
-             `devcon install` always creates a NEW root device node, so it
-             only runs when `devcon find` reports none. Unconditionally,
-             every repair (msiexec /fa, "Repair" in Settings) added another
-             virtual display device; a repair still recreates a missing one. -->
+             install-vdd.ps1 creates the root device node only when there
+             is none (`devcon install` always creates a NEW one, so every
+             repair used to add another virtual display) and otherwise
+             installs the driver on the existing node. It also trusts the
+             driver's signer for the install: as SYSTEM with no desktop,
+             Windows can't ask the user to trust it, and the install used
+             to fail and leave a device without a driver. -->
         <CustomAction
             Id="PenflowInstallVdd"
             Directory="INSTALLDIR"
-            ExeCommand='cmd.exe /d /s /c ""[INSTALLDIR]vdd\devcon.exe" find "Root\MttVDD" | "%SystemRoot%\System32\findstr.exe" /c:"No matching" >nul &amp;&amp; "[INSTALLDIR]vdd\devcon.exe" install "[INSTALLDIR]vdd\MttVDD.inf" "Root\MttVDD""'
+            ExeCommand='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "[INSTALLDIR]vdd\install-vdd.ps1"'
             Execute="deferred"
             Impersonate="no"
             Return="ignore" />
