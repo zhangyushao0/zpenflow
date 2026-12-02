@@ -23,8 +23,8 @@ use windows::Win32::Graphics::Dxgi::{
     },
     IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
     DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
 
@@ -87,6 +87,20 @@ pub fn is_temporary_reopen_failure(e: &EngineError) -> bool {
             DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
         ]
         .contains(&w.code()),
+        _ => false,
+    }
+}
+
+/// Desktop duplication can never work for this process on this output:
+/// `DuplicateOutput` fails with DXGI_ERROR_UNSUPPORTED. On a laptop with
+/// two GPUs this happens when the process runs on the dedicated GPU while
+/// the screen is wired to the integrated one (the outputs then show up
+/// under the dedicated adapter, but can't be duplicated from it).
+pub fn is_unsupported_here(e: &EngineError) -> bool {
+    match e {
+        EngineError::Win32(w) | EngineError::Api { source: w, .. } => {
+            w.code() == DXGI_ERROR_UNSUPPORTED
+        }
         _ => false,
     }
 }
@@ -582,6 +596,21 @@ mod tests {
             "\\\\.\\DISPLAY2 was disconnected".into()
         )));
         assert!(!is_temporary_reopen_failure(&api(E_INVALIDARG)));
+    }
+
+    #[test]
+    fn hybrid_gpu_refusal_is_recognised() {
+        let api = |code: windows::core::HRESULT| -> EngineError {
+            let r: Result<(), windows::core::Error> = Err(windows::core::Error::from_hresult(code));
+            r.api("IDXGIOutput1::DuplicateOutput (desktop duplication)")
+                .unwrap_err()
+        };
+        // Issue #47: a GTX 960M laptop, 0x887A0004 from DuplicateOutput.
+        assert!(is_unsupported_here(&api(DXGI_ERROR_UNSUPPORTED)));
+        assert!(!is_unsupported_here(&api(E_ACCESSDENIED)));
+        assert!(!is_unsupported_here(&EngineError::DisplayChanged(
+            "\\\\.\\DISPLAY2 was disconnected".into()
+        )));
     }
 
     #[test]
