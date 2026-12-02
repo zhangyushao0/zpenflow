@@ -1,15 +1,12 @@
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import {
     Button,
     Switch,
     Dropdown,
     Option,
     SpinButton,
-    Field,
+    Slider,
     Text,
-    Title3,
-    Subtitle2,
-    Caption1,
     MessageBar,
     MessageBarBody,
     MessageBarTitle,
@@ -17,308 +14,344 @@ import {
     Spinner,
     Tooltip,
     makeStyles,
+    mergeClasses,
     tokens,
     shorthands,
 } from "@fluentui/react-components";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { resolveLanguage, translator } from "./i18n.js";
+import pkg from "../package.json";
+
+// Surfaces are translucent so the window's Mica backdrop shows through
+// (opaque on Windows 10, where there is no Mica).
+const CARD_BG = "rgba(255, 255, 255, 0.045)";
+const RAIL_BG = "rgba(0, 0, 0, 0.22)";
 
 const useStyles = makeStyles({
-    root: {
+    shell: {
+        display: "grid",
+        gridTemplateColumns: "200px minmax(0, 1fr)",
+        height: "100vh",
+        color: tokens.colorNeutralForeground1,
+    },
+    rail: {
+        backgroundColor: RAIL_BG,
         display: "flex",
         flexDirection: "column",
-        gap: "16px",
-        padding: "24px 28px 20px",
-        maxWidth: "720px",
-        margin: "0 auto",
-        height: "100vh",
-        boxSizing: "border-box",
-        overflowY: "auto",
+        gap: "2px",
+        ...shorthands.padding("24px", "8px", "12px"),
     },
-    header: {
+    navItem: {
+        position: "relative",
         display: "flex",
         alignItems: "center",
+        gap: "12px",
+        height: "40px",
+        ...shorthands.padding("0", "12px"),
+        ...shorthands.border("0"),
+        ...shorthands.borderRadius("6px"),
+        backgroundColor: "transparent",
+        color: tokens.colorNeutralForeground2,
+        fontSize: "14px",
+        fontFamily: "inherit",
+        textAlign: "left",
+        cursor: "pointer",
+        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.06)" },
+    },
+    navItemOn: {
+        backgroundColor: "rgba(255, 255, 255, 0.08)",
+        color: tokens.colorNeutralForeground1,
+        "::before": {
+            content: '""',
+            position: "absolute",
+            left: "0",
+            top: "12px",
+            width: "3px",
+            height: "16px",
+            ...shorthands.borderRadius("2px"),
+            backgroundColor: tokens.colorBrandForeground1,
+        },
+    },
+    railStatus: {
+        marginTop: "auto",
+        display: "flex",
+        alignItems: "center",
+        gap: "8px",
+        ...shorthands.padding("8px", "12px"),
+        color: tokens.colorNeutralForeground2,
+        fontSize: "13px",
+    },
+    dot: {
+        width: "8px",
+        height: "8px",
+        ...shorthands.borderRadius("50%"),
+        flexShrink: 0,
+    },
+    main: {
+        overflowY: "auto",
+        ...shorthands.padding("24px", "28px"),
+        display: "flex",
+        flexDirection: "column",
         gap: "14px",
     },
-    headerSpacer: { flex: 1 },
-    title: { margin: 0 },
-    statusDetail: {
-        color: tokens.colorNeutralForeground3,
+    pageTitle: {
+        margin: "0 0 2px",
+        fontSize: "22px",
+        fontWeight: 600,
+    },
+    intro: {
+        margin: "-6px 0 0",
+        color: tokens.colorNeutralForeground2,
+    },
+    card: {
+        backgroundColor: CARD_BG,
+        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
+        ...shorthands.borderRadius("8px"),
+        ...shorthands.padding("4px", "20px"),
+    },
+    hero: {
+        display: "flex",
+        alignItems: "center",
+        gap: "16px",
+        ...shorthands.padding("18px", "20px"),
+    },
+    heroIcon: {
+        width: "48px",
+        height: "48px",
+        flexShrink: 0,
+        ...shorthands.borderRadius("10px"),
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+    },
+    heroText: { flex: 1, minWidth: 0 },
+    heroTitle: { fontSize: "18px", fontWeight: 600 },
+    heroSub: {
+        marginTop: "2px",
+        color: tokens.colorNeutralForeground2,
         overflow: "hidden",
         textOverflow: "ellipsis",
         whiteSpace: "nowrap",
-        flex: 1,
     },
-    card: {
-        ...shorthands.padding("16px", "18px"),
-        // Mica is the host window's backdrop. We paint a low-alpha
-        // surface on top so cards read as cards but the desktop blur
-        // stays visible. (Plain `tokens.colorNeutralBackground2` would
-        // be opaque and would hide Mica entirely.)
-        backgroundColor: "rgba(43, 43, 43, 0.55)",
-        backdropFilter: "blur(20px) saturate(120%)",
-        WebkitBackdropFilter: "blur(20px) saturate(120%)",
+    pauseBtn: {
+        backgroundColor: "#f3f3f3",
+        color: "#1b1b1b",
+        ...shorthands.borderColor("#f3f3f3"),
+        ":hover": { backgroundColor: "#e6e6e6", color: "#1b1b1b", ...shorthands.borderColor("#e6e6e6") },
+        ":hover:active": { backgroundColor: "#dadada", color: "#1b1b1b" },
+    },
+    tiles: {
+        display: "grid",
+        gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+        gap: "12px",
+    },
+    tile: {
+        backgroundColor: CARD_BG,
         ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
         ...shorthands.borderRadius("8px"),
+        ...shorthands.padding("14px", "16px"),
+        minWidth: 0,
     },
-    cardTitle: {
-        marginBottom: "12px",
-        textTransform: "uppercase",
-        letterSpacing: "0.05em",
-        color: tokens.colorNeutralForeground3,
-    },
-    subCardTitle: {
-        marginTop: "24px",
-        marginBottom: "12px",
-        paddingTop: "16px",
-        textTransform: "uppercase",
-        letterSpacing: "0.05em",
-        color: tokens.colorNeutralForeground3,
-        ...shorthands.borderTop("1px", "solid", tokens.colorNeutralStroke3),
+    tileLabel: { fontSize: "12px", color: tokens.colorNeutralForeground3 },
+    tileValue: {
+        marginTop: "6px",
+        fontSize: "15px",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
     },
     row: {
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
-        gap: "12px",
-        minHeight: "36px",
+        gap: "16px",
+        minHeight: "58px",
+        ...shorthands.padding("8px", "0"),
+        boxSizing: "border-box",
+        ...shorthands.borderBottom("1px", "solid", tokens.colorNeutralStroke2),
+        ":last-child": { ...shorthands.borderBottom("0") },
     },
-    resolutionField: {
-        display: "flex",
-        flexDirection: "column",
-        alignItems: "stretch",
-        gap: "6px",
-        minHeight: "auto",
+    rowText: { minWidth: 0 },
+    rowDesc: {
         marginTop: "2px",
-        marginBottom: "8px",
-    },
-    rowLabel: {
-        flex: 1,
-        color: tokens.colorNeutralForeground1,
-    },
-    resolutionControl: {
-        display: "flex",
-        flexDirection: "column",
-        gap: "8px",
-        width: "100%",
-        minWidth: 0,
-    },
-    resolutionDropdown: {
-        width: "100%",
-        minWidth: 0,
-    },
-    resolutionInputs: {
-        display: "grid",
-        gridTemplateColumns: "minmax(96px, 1fr) 20px minmax(96px, 1fr)",
-        alignItems: "center",
-        columnGap: "8px",
-    },
-    resolutionSeparator: {
+        fontSize: "12px",
         color: tokens.colorNeutralForeground3,
-        textAlign: "center",
-        lineHeight: "32px",
-        minWidth: "20px",
-        position: "relative",
-        zIndex: 1,
     },
-    resolutionSpin: {
-        width: "100%",
-        minWidth: 0,
-    },
-    bindingRow: {
+    rowControl: {
         display: "flex",
-        flexDirection: "column",
+        alignItems: "center",
         gap: "8px",
-        paddingTop: "10px",
-        paddingBottom: "10px",
-        ...shorthands.borderTop("1px", "solid", tokens.colorNeutralStroke3),
+        flexShrink: 0,
     },
-    bindingHeader: {
-        display: "flex",
-        alignItems: "center",
-        gap: "12px",
-    },
-    bindingHeaderLabel: {
-        flex: "0 0 130px",
-        color: tokens.colorNeutralForeground1,
-    },
-    bindingHeaderDropdown: {
-        flex: "0 1 200px",
-        minWidth: 0,
-    },
-    bindingDetail: {
-        display: "flex",
-        alignItems: "center",
-        gap: "6px",
-        flexWrap: "wrap",
-        paddingLeft: "142px",
-    },
-    bindingDetailEmpty: {
-        paddingLeft: "142px",
-        color: tokens.colorNeutralForeground4,
-        fontSize: "12px",
-        fontStyle: "italic",
-    },
-    modBtn: {
-        ...shorthands.padding("3px", "9px"),
-        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
-        ...shorthands.borderRadius("4px"),
-        backgroundColor: "transparent",
-        color: tokens.colorNeutralForeground3,
-        fontSize: "12px",
-        height: "26px",
-        cursor: "pointer",
-        userSelect: "none",
-        ":hover": {
-            backgroundColor: tokens.colorNeutralBackground1Hover,
-        },
-    },
-    modBtnOn: {
-        backgroundColor: tokens.colorBrandBackground2,
-        color: tokens.colorBrandForeground2,
-        ...shorthands.border("1px", "solid", tokens.colorBrandStroke1),
-    },
-    keyCapture: {
-        ...shorthands.padding("3px", "10px"),
-        ...shorthands.border("1px", "dashed", tokens.colorNeutralStroke1),
-        ...shorthands.borderRadius("4px"),
-        height: "26px",
-        minWidth: "80px",
+    seg: {
         display: "inline-flex",
-        alignItems: "center",
-        cursor: "pointer",
-        color: tokens.colorNeutralForeground1,
-        fontSize: "12px",
-        fontFamily: "ui-monospace, 'Cascadia Mono', Consolas, monospace",
-        backgroundColor: tokens.colorNeutralBackground1,
-        ":hover": {
-            ...shorthands.border("1px", "dashed", tokens.colorBrandStroke1),
-        },
-    },
-    keyCaptureCapturing: {
-        ...shorthands.border("1px", "solid", tokens.colorBrandStroke1),
-        backgroundColor: tokens.colorBrandBackground2,
-        color: tokens.colorBrandForeground2,
-    },
-    keyCaptureEmpty: {
-        color: tokens.colorNeutralForeground4,
-        fontStyle: "italic",
-    },
-    mouseGroup: {
-        display: "inline-flex",
-        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke2),
-        ...shorthands.borderRadius("4px"),
+        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
+        ...shorthands.borderRadius("6px"),
         overflow: "hidden",
     },
-    mouseBtn: {
-        ...shorthands.padding("3px", "12px"),
-        ...shorthands.border("none"),
-        borderRight: `1px solid ${tokens.colorNeutralStroke2}`,
+    segBtn: {
+        minWidth: "64px",
+        height: "32px",
+        ...shorthands.padding("0", "14px"),
+        ...shorthands.border("0"),
         backgroundColor: "transparent",
-        color: tokens.colorNeutralForeground3,
-        fontSize: "12px",
-        height: "26px",
+        color: tokens.colorNeutralForeground2,
+        fontFamily: "inherit",
+        fontSize: "14px",
         cursor: "pointer",
-        ":hover": { backgroundColor: tokens.colorNeutralBackground1Hover },
+        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.06)" },
+        ":not(:first-child)": { ...shorthands.borderLeft("1px", "solid", tokens.colorNeutralStroke1) },
     },
-    mouseBtnOn: {
+    segBtnOn: {
+        backgroundColor: tokens.colorBrandBackground2,
+        color: tokens.colorBrandForeground2,
+        ":hover": { backgroundColor: tokens.colorBrandBackground2Hover },
+    },
+    dropdown: { minWidth: "170px" },
+    spin: { width: "96px" },
+    times: { color: tokens.colorNeutralForeground3 },
+    slider: { width: "200px" },
+    sliderValue: { width: "76px", textAlign: "right" },
+    footer: {
+        marginTop: "auto",
+        display: "flex",
+        alignItems: "center",
+        gap: "18px",
+        flexWrap: "wrap",
+        color: tokens.colorNeutralForeground2,
+        fontSize: "13px",
+    },
+    footerItem: { display: "flex", alignItems: "center", gap: "6px" },
+    footerEnd: { marginLeft: "auto" },
+    // Pen buttons.
+    bindingLabel: { width: "110px", flexShrink: 0 },
+    bindingControls: {
+        flex: 1,
+        display: "flex",
+        alignItems: "center",
+        gap: "8px",
+        flexWrap: "wrap",
+    },
+    modBtn: {
+        height: "28px",
+        ...shorthands.padding("0", "10px"),
+        ...shorthands.border("1px", "solid", tokens.colorNeutralStroke1),
+        ...shorthands.borderRadius("4px"),
+        backgroundColor: "transparent",
+        color: tokens.colorNeutralForeground2,
+        fontFamily: "inherit",
+        fontSize: "12px",
+        cursor: "pointer",
+        ":hover": { backgroundColor: "rgba(255, 255, 255, 0.06)" },
+    },
+    keyCapture: {
+        minWidth: "140px",
+        height: "28px",
+        ...shorthands.padding("0", "10px"),
+        ...shorthands.border("1px", "dashed", tokens.colorNeutralStroke1),
+        ...shorthands.borderRadius("4px"),
+        backgroundColor: "rgba(0, 0, 0, 0.2)",
+        color: tokens.colorNeutralForeground1,
+        fontFamily: "'Cascadia Mono', Consolas, monospace",
+        fontSize: "12px",
+        cursor: "pointer",
+        ":hover": { ...shorthands.borderColor(tokens.colorBrandStroke1) },
+    },
+    keyCaptureOn: {
+        ...shorthands.borderStyle("solid"),
+        ...shorthands.borderColor(tokens.colorBrandStroke1),
         backgroundColor: tokens.colorBrandBackground2,
         color: tokens.colorBrandForeground2,
     },
-    footer: {
+    keyCaptureEmpty: { color: tokens.colorNeutralForeground3, fontFamily: "inherit" },
+    note: { fontSize: "13px", color: tokens.colorNeutralForeground2 },
+    // MessageBar text is one line by default; let long messages wrap.
+    wrap: { whiteSpace: "normal", wordBreak: "break-word" },
+    about: {
         display: "flex",
-        justifyContent: "flex-end",
         alignItems: "center",
         gap: "12px",
-        marginTop: "auto",
-    },
-    saveStatus: {
-        marginRight: "auto",
-        color: tokens.colorNeutralForeground3,
-    },
-    hint: {
-        color: tokens.colorNeutralForeground4,
-        fontSize: "12px",
-        marginTop: "-4px",
-        marginBottom: "8px",
-    },
-    // Connected-state Pause button: white background with dark text so it
-    // reads as a calm "currently up" indicator rather than a primary-blue
-    // call-to-action. Colors are hardcoded (rather than tokens) because
-    // we want literal white regardless of theme — Fluent's neutral
-    // tokens go dark on the dark theme this app uses.
-    connectBtnConnected: {
-        backgroundColor: "#ffffff",
-        ...shorthands.borderColor("#ffffff"),
-        color: "#1f1f1f",
-        ":hover": {
-            backgroundColor: "#f3f3f3",
-            ...shorthands.borderColor("#f3f3f3"),
-            color: "#1f1f1f",
-        },
-        ":hover:active": {
-            backgroundColor: "#e6e6e6",
-            ...shorthands.borderColor("#e6e6e6"),
-            color: "#1f1f1f",
-        },
-    },
-    // Icon-only Reconnect button next to the status button. Fixed-square
-    // so the icon centers cleanly; default Fluent button paddings would
-    // make it noticeably wider than tall.
-    reconnectIconBtn: {
-        minWidth: "32px",
-        width: "32px",
-        height: "32px",
-        ...shorthands.padding(0),
-    },
-    // Red disabled variant for the "Error" state. The :disabled override is
-    // needed because Fluent's default disabled rule otherwise paints the
-    // button neutral gray and would hide the danger signal.
-    connectBtnError: {
-        backgroundColor: tokens.colorStatusDangerBackground3,
-        ...shorthands.borderColor(tokens.colorStatusDangerBorderActive),
-        color: tokens.colorNeutralForegroundOnBrand,
-        ":disabled": {
-            backgroundColor: tokens.colorStatusDangerBackground3,
-            ...shorthands.borderColor(tokens.colorStatusDangerBorderActive),
-            color: tokens.colorNeutralForegroundOnBrand,
-        },
+        ...shorthands.padding("14px", "20px"),
     },
 });
 
-/** Inline refresh icon used by the header reconnect button.
- *  Fluent-ArrowClockwise-style — single 270° arc with an arrowhead.
- *  Inlined as SVG so we don't pull in @fluentui/react-icons (~10 MB)
- *  for a single 16×16 glyph. `currentColor` so the icon tracks Fluent's
- *  button foreground tokens (including the disabled state). */
-const ReconnectIcon = () => (
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-        <path
-            fill="currentColor"
-            d="M8 2.75a5.25 5.25 0 1 0 5.21 5.84.5.5 0 0 1 .99.12A6.25 6.25 0 1 1 8 1.75v-.5a.5.5 0 0 1 .85-.36l1.5 1.5a.5.5 0 0 1 0 .71l-1.5 1.5A.5.5 0 0 1 8 4.25v-1.5z"
-        />
+// ---------- icons (inline so we don't pull in @fluentui/react-icons) ----------
+
+const Svg = ({ size = 18, children, ...rest }) => (
+    <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        {...rest}
+    >
+        {children}
     </svg>
 );
+const TabletIcon = (p) => (
+    <Svg {...p}>
+        <rect x="5" y="3" width="14" height="18" rx="2" />
+        <path d="M11 18h2" />
+    </Svg>
+);
+const MonitorIcon = (p) => (
+    <Svg {...p}>
+        <rect x="3" y="4" width="18" height="12" rx="2" />
+        <path d="M8 20h8M12 16v4" />
+    </Svg>
+);
+const PenIcon = (p) => (
+    <Svg {...p}>
+        <path d="M4 20l4-1 11-11-3-3L5 16z" />
+        <path d="M14 6l3 3" />
+    </Svg>
+);
+const SlidersIcon = (p) => (
+    <Svg {...p}>
+        <path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12" />
+        <circle cx="16" cy="6" r="2" />
+        <circle cx="10" cy="12" r="2" />
+        <circle cx="18" cy="18" r="2" />
+    </Svg>
+);
+const ReconnectIcon = (p) => (
+    <Svg size={16} strokeWidth="1.8" {...p}>
+        <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+        <path d="M20 5v6h-6" />
+    </Svg>
+);
+const CheckIcon = () => (
+    <Svg size={14} strokeWidth="2.2" stroke="#6ccb5f">
+        <path d="M5 12l5 5 9-10" />
+    </Svg>
+);
+
+// ---------- constants and helpers ----------
 
 const MOD_ORDER = ["Ctrl", "Alt", "Shift", "Win"];
 const DEFAULT_RESOLUTION = { width: 2880, height: 1800 };
 const RESOLUTION_PRESETS = [
-    { key: "2880x1800", label: "2880×1800 native", width: 2880, height: 1800 },
-    { key: "2560x1600", label: "2560×1600", width: 2560, height: 1600 },
-    { key: "1920x1200", label: "1920×1200", width: 1920, height: 1200 },
-    { key: "1920x1080", label: "1920×1080", width: 1920, height: 1080 },
-    { key: "1600x1000", label: "1600×1000", width: 1600, height: 1000 },
-    { key: "1280x800", label: "1280×800", width: 1280, height: 800 },
+    { key: "2880x1800", width: 2880, height: 1800, native: true },
+    { key: "2560x1600", width: 2560, height: 1600 },
+    { key: "1920x1200", width: 1920, height: 1200 },
+    { key: "1920x1080", width: 1920, height: 1080 },
+    { key: "1600x1000", width: 1600, height: 1000 },
+    { key: "1280x800", width: 1280, height: 800 },
 ];
 
-function resolutionKey(resolution) {
-    const key = `${resolution.width}x${resolution.height}`;
+function resolutionKey(r) {
+    const key = `${r.width}x${r.height}`;
     return RESOLUTION_PRESETS.some((p) => p.key === key) ? key : "custom";
 }
 
-function resolutionLabel(resolution) {
-    return RESOLUTION_PRESETS.find((p) => p.key === resolutionKey(resolution))?.label
-        ?? `${resolution.width}×${resolution.height}`;
+function presetLabel(p, t) {
+    return `${p.width}×${p.height}${p.native ? ` (${t("native")})` : ""}`;
 }
 
 function numericSpinValue(data) {
@@ -327,18 +360,31 @@ function numericSpinValue(data) {
     return Number.isFinite(value) ? Math.round(value) : null;
 }
 
-function statusDescription(state) {
+/** "waiting" covers listening and disconnected: both wait for the tablet. */
+function phase(state) {
     switch (state.state) {
-        case "stopped": return "Service paused";
-        case "preparing": return "Starting ADB daemon — first install can take 10–30 s";
-        case "listening": return "Waiting for the Penflow Android app";
-        case "connecting": return `Negotiating with ${state.peer}`;
-        case "connected": return `${state.device_width}×${state.device_height}  ${state.peer}`;
-        case "disconnected": return "Last session ended";
-        case "error": return state.message;
-        default: return "starting…";
+        case "connected":
+        case "connecting":
+        case "preparing":
+        case "stopped":
+        case "error":
+            return state.state;
+        case "listening":
+        case "disconnected":
+            return "waiting";
+        default:
+            return "preparing";
     }
 }
+
+const PHASE_COLOR = {
+    connected: "#6ccb5f",
+    waiting: "#e8b44c",
+    connecting: "#e8b44c",
+    preparing: "#a0a0a0",
+    stopped: "#a0a0a0",
+    error: "#f1707b",
+};
 
 function splitKeySpec(spec) {
     const parts = (spec || "").split("+").map((x) => x.trim()).filter(Boolean);
@@ -355,7 +401,7 @@ function joinKeySpec(mods, key) {
     return [...mods, key].filter(Boolean).join("+");
 }
 
-/** Convert a Rust `Binding` enum value into editor state. */
+/** A Rust `Binding` value as editor state. */
 function bindingToState(binding) {
     const s = { kind: binding.kind, mods: [], key: "", mouse: "left" };
     switch (binding.kind) {
@@ -375,37 +421,349 @@ function bindingToState(binding) {
 
 function stateToBinding(s) {
     switch (s.kind) {
-        case "none":         return { kind: "none" };
-        case "eraser_toggle":return { kind: "eraser_toggle" };
-        case "key_tap":      return { kind: "key_tap",  key: joinKeySpec(s.mods, s.key) };
-        case "key_hold":     return { kind: "key_hold", key: joinKeySpec(s.mods, s.key) };
-        case "key_chord":    return { kind: "key_chord", keys: [...s.mods, s.key].filter(Boolean) };
-        case "mouse_button": return { kind: "mouse_button", button: s.mouse };
+        case "none":          return { kind: "none" };
+        case "eraser_toggle": return { kind: "eraser_toggle" };
+        case "key_tap":       return { kind: "key_tap", key: joinKeySpec(s.mods, s.key) };
+        case "key_hold":      return { kind: "key_hold", key: joinKeySpec(s.mods, s.key) };
+        case "key_chord":     return { kind: "key_chord", keys: [...s.mods, s.key].filter(Boolean) };
+        case "mouse_button":  return { kind: "mouse_button", button: s.mouse };
     }
 }
 
-function BindingRow({ label, slot, onChange, styles }) {
+// ---------- small building blocks ----------
+
+function Segmented({ label, value, options, onChange, styles }) {
+    return (
+        <div role="radiogroup" aria-label={label} className={styles.seg}>
+            {options.map((o) => (
+                <button
+                    key={o.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={value === o.value}
+                    className={mergeClasses(styles.segBtn, value === o.value && styles.segBtnOn)}
+                    onClick={() => onChange(o.value)}
+                >
+                    {o.label}
+                </button>
+            ))}
+        </div>
+    );
+}
+
+function Row({ title, desc, children, styles }) {
+    return (
+        <div className={styles.row}>
+            <div className={styles.rowText}>
+                <div>{title}</div>
+                {desc && <div className={styles.rowDesc}>{desc}</div>}
+            </div>
+            <div className={styles.rowControl}>{children}</div>
+        </div>
+    );
+}
+
+function SwitchRow({ title, desc, checked, onChange, styles }) {
+    return (
+        <Row title={title} desc={desc} styles={styles}>
+            <Switch aria-label={title} checked={checked} onChange={(_, d) => onChange(d.checked)} />
+        </Row>
+    );
+}
+
+// ---------- pages ----------
+
+function HomePage({ ctx }) {
+    const { t, styles, status, settings, setSettings, lastError, onToggle, onConnect } = ctx;
+    const ph = phase(status);
+    const heroTitle = {
+        connected: t("heroConnected"),
+        waiting: t("heroWaiting"),
+        preparing: t("heroPreparing"),
+        connecting: t("heroConnecting"),
+        stopped: t("heroStopped"),
+        error: t("heroError"),
+    }[ph];
+    const heroSub = {
+        connected: `${status.device_width}×${status.device_height} · ${status.peer ?? ""}`,
+        waiting: t("subWaiting"),
+        preparing: t("subPreparing"),
+        connecting: status.peer ?? "",
+        stopped: t("subStopped"),
+        error: t("subError"),
+    }[ph];
+    const iconColors = {
+        connected: ["#233a22", "#8fdc84"],
+        error: ["#3d2226", "#f1909a"],
+    }[ph] ?? ["rgba(255,255,255,0.07)", tokens.colorNeutralForeground2];
+    // Pause while running (including retrying after an error), Resume when
+    // paused, nothing to press while starting up.
+    const actionable = ph === "connected" || ph === "error" || ph === "waiting" || ph === "stopped";
+    const isDuplicate = settings.topology === "duplicate";
+    const screenOff = isDuplicate && settings.screen_off === true;
+    const res = settings.vdd_resolution ?? DEFAULT_RESOLUTION;
+
+    return (
+        <>
+            <h1 className={styles.pageTitle}>{t("navHome")}</h1>
+            <ctx.Banners />
+            <section className={mergeClasses(styles.card, styles.hero)}>
+                <div
+                    className={styles.heroIcon}
+                    style={{ backgroundColor: iconColors[0], color: iconColors[1] }}
+                >
+                    {ph === "preparing" || ph === "connecting"
+                        ? <Spinner size="small" />
+                        : <TabletIcon size={24} />}
+                </div>
+                <div className={styles.heroText}>
+                    <div className={styles.heroTitle}>{heroTitle}</div>
+                    <div className={styles.heroSub} title={heroSub}>{heroSub}</div>
+                </div>
+                {ph === "connected" && (
+                    <Tooltip content={t("reconnectTip")} relationship="description" withArrow>
+                        <Button
+                            appearance="secondary"
+                            icon={<ReconnectIcon />}
+                            aria-label={t("reconnect")}
+                            onClick={onConnect}
+                        />
+                    </Tooltip>
+                )}
+                {actionable && (
+                    <Button
+                        appearance={ph === "stopped" ? "primary" : "secondary"}
+                        className={ph === "connected" ? styles.pauseBtn : undefined}
+                        onClick={onToggle}
+                    >
+                        {ph === "stopped" ? t("resume") : t("pause")}
+                    </Button>
+                )}
+            </section>
+            {lastError && (
+                <MessageBar intent="error">
+                    <MessageBarBody>
+                        <MessageBarTitle>
+                            {status.state === "error" ? t("errorTitle") : t("lastErrorTitle")}
+                        </MessageBarTitle>
+                        <span className={styles.wrap}>{lastError}</span>
+                    </MessageBarBody>
+                </MessageBar>
+            )}
+            <div className={styles.tiles}>
+                <div className={styles.tile}>
+                    <div className={styles.tileLabel}>{t("tileVideo")}</div>
+                    <div className={styles.tileValue}>
+                        {screenOff
+                            ? t("videoOff")
+                            : `${isDuplicate ? t("primaryMonitor") : `${res.width}×${res.height}`} · ${settings.fps} fps`}
+                    </div>
+                </div>
+                <div className={styles.tile}>
+                    <div className={styles.tileLabel}>{t("tileCodec")}</div>
+                    <div className={styles.tileValue}>
+                        {screenOff
+                            ? "—"
+                            : `${settings.codec === "hevc" ? "HEVC" : "H.264"} · ${Math.round(settings.bitrate_bps / 1_000_000)} Mbps`}
+                    </div>
+                </div>
+            </div>
+            <section className={styles.card}>
+                <Row
+                    title={t("mode")}
+                    desc={isDuplicate ? t("duplicateDesc") : t("extendDesc")}
+                    styles={styles}
+                >
+                    <Segmented
+                        label={t("mode")}
+                        value={settings.topology ?? "extend"}
+                        options={[
+                            { value: "extend", label: t("extend") },
+                            { value: "duplicate", label: t("duplicate") },
+                        ]}
+                        onChange={(v) => setSettings({ ...settings, topology: v })}
+                        styles={styles}
+                    />
+                </Row>
+                {isDuplicate && (
+                    <SwitchRow
+                        title={t("blockTouch")}
+                        desc={t("blockTouchDesc")}
+                        checked={settings.disable_touch === true}
+                        onChange={(v) => setSettings({ ...settings, disable_touch: v })}
+                        styles={styles}
+                    />
+                )}
+            </section>
+            <ctx.Footer />
+        </>
+    );
+}
+
+function DisplayPage({ ctx }) {
+    const { t, styles, settings, setSettings, onConnect } = ctx;
+    const isDuplicate = settings.topology === "duplicate";
+    const screenOff = isDuplicate && settings.screen_off === true;
+    const res = settings.vdd_resolution ?? DEFAULT_RESOLUTION;
+    const [customPicked, setCustomPicked] = useState(false);
+    const resKey = customPicked ? "custom" : resolutionKey(res);
+    const setRes = (next) => setSettings({ ...settings, vdd_resolution: next });
+    const preset = RESOLUTION_PRESETS.find((p) => p.key === resKey);
+    const mbps = Math.round(settings.bitrate_bps / 1_000_000);
+
+    return (
+        <>
+            <h1 className={styles.pageTitle}>{t("navDisplay")}</h1>
+            <section className={styles.card}>
+                <Row
+                    title={t("mode")}
+                    desc={isDuplicate ? t("duplicateDesc") : t("extendDesc")}
+                    styles={styles}
+                >
+                    <Segmented
+                        label={t("mode")}
+                        value={settings.topology ?? "extend"}
+                        options={[
+                            { value: "extend", label: t("extend") },
+                            { value: "duplicate", label: t("duplicate") },
+                        ]}
+                        onChange={(v) => setSettings({ ...settings, topology: v })}
+                        styles={styles}
+                    />
+                </Row>
+                {!isDuplicate && (
+                    <Row title={t("resolution")} desc={t("resolutionDesc")} styles={styles}>
+                        <Dropdown
+                            aria-label={t("resolution")}
+                            className={styles.dropdown}
+                            value={preset ? presetLabel(preset, t) : t("custom")}
+                            selectedOptions={[resKey]}
+                            onOptionSelect={(_, d) => {
+                                const p = RESOLUTION_PRESETS.find((x) => x.key === d.optionValue);
+                                setCustomPicked(!p);
+                                if (p) setRes({ width: p.width, height: p.height });
+                            }}
+                        >
+                            {RESOLUTION_PRESETS.map((p) => (
+                                <Option key={p.key} value={p.key}>{presetLabel(p, t)}</Option>
+                            ))}
+                            <Option value="custom">{t("custom")}</Option>
+                        </Dropdown>
+                    </Row>
+                )}
+                {!isDuplicate && resKey === "custom" && (
+                    <Row title={t("custom")} styles={styles}>
+                        <SpinButton
+                            aria-label={t("width")}
+                            className={styles.spin}
+                            value={res.width}
+                            min={640}
+                            max={7680}
+                            step={2}
+                            onChange={(_, d) => {
+                                const v = numericSpinValue(d);
+                                if (v !== null) setRes({ ...res, width: v });
+                            }}
+                        />
+                        <span className={styles.times}>×</span>
+                        <SpinButton
+                            aria-label={t("height")}
+                            className={styles.spin}
+                            value={res.height}
+                            min={480}
+                            max={4320}
+                            step={2}
+                            onChange={(_, d) => {
+                                const v = numericSpinValue(d);
+                                if (v !== null) setRes({ ...res, height: v });
+                            }}
+                        />
+                    </Row>
+                )}
+                {isDuplicate && (
+                    <>
+                        <SwitchRow
+                            title={t("screenOff")}
+                            desc={t("screenOffDesc")}
+                            checked={settings.screen_off === true}
+                            onChange={(v) => setSettings({ ...settings, screen_off: v })}
+                            styles={styles}
+                        />
+                        <SwitchRow
+                            title={t("blockTouch")}
+                            desc={t("blockTouchDesc")}
+                            checked={settings.disable_touch === true}
+                            onChange={(v) => setSettings({ ...settings, disable_touch: v })}
+                            styles={styles}
+                        />
+                    </>
+                )}
+            </section>
+            {!screenOff && (
+                <section className={styles.card}>
+                    <Row title={t("fps")} styles={styles}>
+                        <Segmented
+                            label={t("fps")}
+                            value={String(settings.fps)}
+                            options={["60", "90", "120"].map((v) => ({ value: v, label: v }))}
+                            onChange={(v) => setSettings({ ...settings, fps: Number(v) })}
+                            styles={styles}
+                        />
+                    </Row>
+                    <Row title={t("codec")} desc={t("codecDesc")} styles={styles}>
+                        <Segmented
+                            label={t("codec")}
+                            value={settings.codec}
+                            options={[
+                                { value: "hevc", label: "HEVC" },
+                                { value: "h264", label: "H.264" },
+                            ]}
+                            onChange={(v) => setSettings({ ...settings, codec: v })}
+                            styles={styles}
+                        />
+                    </Row>
+                    <Row title={t("bitrate")} styles={styles}>
+                        <Slider
+                            aria-label={t("bitrate")}
+                            className={styles.slider}
+                            min={5}
+                            max={200}
+                            step={5}
+                            value={Math.min(200, Math.max(5, mbps))}
+                            onChange={(_, d) => setSettings({ ...settings, bitrate_bps: d.value * 1_000_000 })}
+                        />
+                        <span className={styles.sliderValue}>{mbps} Mbps</span>
+                    </Row>
+                </section>
+            )}
+            {isDuplicate && <Text className={styles.note}>{t("duplicateNote")}</Text>}
+            <div className={styles.footer}>
+                <span>{t("applyNext")}</span>
+                <Button className={styles.footerEnd} onClick={onConnect}>{t("reconnectNow")}</Button>
+            </div>
+        </>
+    );
+}
+
+function BindingRow({ label, slot, onChange, t, styles }) {
     const [capturing, setCapturing] = useState(false);
     const captureRef = useRef(null);
-
-    const setKind = (kind) => onChange({ ...slot, kind });
-    const toggleMod = (m) => {
-        const mods = slot.mods.includes(m)
-            ? slot.mods.filter((x) => x !== m)
-            : [...slot.mods, m];
-        onChange({ ...slot, mods });
-    };
+    const kinds = [
+        ["none", t("kindNone")],
+        ["key_tap", t("kindTap")],
+        ["key_hold", t("kindHold")],
+        ["mouse_button", t("kindMouse")],
+        ["eraser_toggle", t("kindEraser")],
+    ];
+    const kindLabel = (kinds.find(([k]) => k === slot.kind) ?? [null, slot.kind])[1];
     const setKey = (mods, key) => onChange({ ...slot, mods, key });
-    const setMouse = (mouse) => onChange({ ...slot, mouse });
-    const clear = () => onChange({ ...slot, mods: [], key: "" });
 
     const onKeyDown = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") {
+        if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) {
             if (slot.kind === "key_hold") {
-                const m = e.key === "Meta" ? "Win" : e.key;
-                setKey([m], "");
+                setKey([e.key === "Meta" ? "Win" : e.key === "Control" ? "Ctrl" : e.key], "");
                 setCapturing(false);
             }
             return;
@@ -422,120 +780,187 @@ function BindingRow({ label, slot, onChange, styles }) {
         setCapturing(false);
     };
 
-    const renderDetail = () => {
-        if (slot.kind === "none") return null;
-        if (slot.kind === "eraser_toggle") {
-            return (
-                <span className={styles.bindingDetailEmpty}>
-                    Toggles eraser tool while pressed
-                </span>
-            );
-        }
-        if (slot.kind === "mouse_button") {
-            return (
-                <div className={styles.bindingDetail}>
-                    <div className={styles.mouseGroup}>
-                        {[["left","Left"],["middle","Middle"],["right","Right"]].map(([v, l]) => (
-                            <button
-                                key={v}
-                                type="button"
-                                className={
-                                    styles.mouseBtn + (slot.mouse === v ? " " + styles.mouseBtnOn : "")
-                                }
-                                onClick={() => setMouse(v)}
-                            >{l}</button>
-                        ))}
-                    </div>
-                </div>
-            );
-        }
-        // key_tap / key_hold / key_chord
-        return (
-            <div className={styles.bindingDetail}>
-                {MOD_ORDER.map((m) => (
-                    <button
-                        key={m}
-                        type="button"
-                        className={
-                            styles.modBtn + (slot.mods.includes(m) ? " " + styles.modBtnOn : "")
-                        }
-                        onClick={() => toggleMod(m)}
-                    >{m}</button>
-                ))}
-                <span
-                    ref={captureRef}
-                    tabIndex={0}
-                    className={
-                        styles.keyCapture
-                        + (capturing ? " " + styles.keyCaptureCapturing : "")
-                        + (!slot.key && !capturing ? " " + styles.keyCaptureEmpty : "")
-                    }
-                    onClick={() => {
-                        setCapturing(true);
-                        setTimeout(() => captureRef.current?.focus(), 0);
-                    }}
-                    onKeyDown={onKeyDown}
-                    onBlur={() => setCapturing(false)}
-                >
-                    {capturing ? "press a key…" : (slot.key || "press a key")}
-                </span>
+    let detail = null;
+    if (slot.kind === "eraser_toggle") {
+        detail = <span className={styles.rowDesc}>{t("eraserDesc")}</span>;
+    } else if (slot.kind === "mouse_button") {
+        detail = (
+            <Segmented
+                label={t("kindMouse")}
+                value={slot.mouse}
+                options={[
+                    { value: "left", label: t("mouseLeft") },
+                    { value: "middle", label: t("mouseMiddle") },
+                    { value: "right", label: t("mouseRight") },
+                ]}
+                onChange={(v) => onChange({ ...slot, mouse: v })}
+                styles={styles}
+            />
+        );
+    } else if (slot.kind !== "none") {
+        const combo = joinKeySpec(slot.mods, slot.key);
+        detail = (
+            <>
                 <button
                     type="button"
-                    className={styles.modBtn}
-                    onClick={clear}
-                    title="Clear"
-                >✕</button>
-            </div>
+                    className={mergeClasses(
+                        styles.keyCapture,
+                        capturing && styles.keyCaptureOn,
+                        !combo && !capturing && styles.keyCaptureEmpty,
+                    )}
+                    onClick={() => setCapturing(true)}
+                    onKeyDown={capturing ? onKeyDown : undefined}
+                    onBlur={() => setCapturing(false)}
+                >
+                    {capturing ? t("pressKey") : combo || t("setKey")}
+                </button>
+                {combo && (
+                    <button
+                        type="button"
+                        className={styles.modBtn}
+                        aria-label={t("clear")}
+                        title={t("clear")}
+                        onClick={() => onChange({ ...slot, mods: [], key: "" })}
+                    >
+                        ✕
+                    </button>
+                )}
+            </>
         );
-    };
+    }
 
     return (
-        <div className={styles.bindingRow}>
-            <div className={styles.bindingHeader}>
-                <span className={styles.bindingHeaderLabel}>{label}</span>
-                <div className={styles.bindingHeaderDropdown}>
-                    <Dropdown
-                        value={kindLabel(slot.kind)}
-                        selectedOptions={[slot.kind]}
-                        onOptionSelect={(_, d) => setKind(d.optionValue)}
-                    >
-                        <Option value="none">Disabled</Option>
-                        <Option value="key_tap">Tap key</Option>
-                        <Option value="key_hold">Hold key</Option>
-                        <Option value="mouse_button">Mouse button</Option>
-                        <Option value="eraser_toggle">Eraser toggle</Option>
-                    </Dropdown>
-                </div>
+        <div className={styles.row}>
+            <div className={styles.bindingLabel}>{label}</div>
+            <div className={styles.bindingControls}>
+                <Dropdown
+                    aria-label={label}
+                    className={styles.dropdown}
+                    value={kindLabel}
+                    selectedOptions={[slot.kind]}
+                    onOptionSelect={(_, d) => onChange({ ...slot, kind: d.optionValue })}
+                >
+                    {kinds.map(([k, l]) => (
+                        <Option key={k} value={k}>{l}</Option>
+                    ))}
+                </Dropdown>
+                {detail}
             </div>
-            {renderDetail()}
         </div>
     );
 }
 
-function kindLabel(k) {
-    return ({
-        none: "Disabled",
-        key_tap: "Tap key",
-        key_hold: "Hold key",
-        mouse_button: "Mouse button",
-        eraser_toggle: "Eraser toggle",
-    })[k] || k;
+function PenPage({ ctx }) {
+    const { t, styles, slots, setSlots } = ctx;
+    const labels = [t("button1"), t("button2"), t("button3")];
+    return (
+        <>
+            <h1 className={styles.pageTitle}>{t("navPen")}</h1>
+            <p className={styles.intro}>{t("penIntro")}</p>
+            <section className={styles.card}>
+                {labels.map((label, idx) => (
+                    <BindingRow
+                        key={idx}
+                        label={label}
+                        slot={slots[idx]}
+                        onChange={(next) => {
+                            const ns = [...slots];
+                            ns[idx] = next;
+                            setSlots(ns);
+                        }}
+                        t={t}
+                        styles={styles}
+                    />
+                ))}
+            </section>
+        </>
+    );
 }
+
+function SystemPage({ ctx }) {
+    const { t, styles, settings, setSettings, elevated } = ctx;
+    const languages = [
+        ["system", t("languageSystem")],
+        ["en", "English"],
+        ["zh", "简体中文"],
+    ];
+    const language = settings.language ?? "system";
+    return (
+        <>
+            <h1 className={styles.pageTitle}>{t("navSystem")}</h1>
+            <section className={styles.card}>
+                <SwitchRow
+                    title={t("autostart")}
+                    checked={settings.autostart}
+                    onChange={(v) => setSettings({ ...settings, autostart: v })}
+                    styles={styles}
+                />
+                <SwitchRow
+                    title={t("runAsAdmin")}
+                    desc={t("runAsAdminDesc", { now: elevated ? t("elevatedNow") : t("unelevatedNow") })}
+                    checked={settings.run_as_admin}
+                    onChange={(v) => setSettings({ ...settings, run_as_admin: v })}
+                    styles={styles}
+                />
+                <SwitchRow
+                    title={t("hud")}
+                    desc={t("hudDesc")}
+                    checked={settings.hud_enabled !== false}
+                    onChange={(v) => setSettings({ ...settings, hud_enabled: v })}
+                    styles={styles}
+                />
+                <Row title={t("language")} styles={styles}>
+                    <Dropdown
+                        aria-label={t("language")}
+                        className={styles.dropdown}
+                        value={(languages.find(([k]) => k === language) ?? languages[0])[1]}
+                        selectedOptions={[language]}
+                        onOptionSelect={(_, d) => setSettings({ ...settings, language: d.optionValue })}
+                    >
+                        {languages.map(([k, l]) => (
+                            <Option key={k} value={k}>{l}</Option>
+                        ))}
+                    </Dropdown>
+                </Row>
+            </section>
+            <section className={mergeClasses(styles.card, styles.about)}>
+                <div style={{ flex: 1 }}>
+                    <div>Penflow {pkg.version}</div>
+                    <div className={styles.rowDesc}>{t("aboutDesc")}</div>
+                </div>
+                <Button onClick={() => invoke("open_log_folder").catch(() => {})}>{t("openLogs")}</Button>
+            </section>
+        </>
+    );
+}
+
+// ---------- app ----------
+
+const PAGES = [
+    { id: "home", label: "navHome", Icon: TabletIcon, Page: HomePage },
+    { id: "display", label: "navDisplay", Icon: MonitorIcon, Page: DisplayPage },
+    { id: "pen", label: "navPen", Icon: PenIcon, Page: PenPage },
+    { id: "system", label: "navSystem", Icon: SlidersIcon, Page: SystemPage },
+];
 
 export default function App() {
     const styles = useStyles();
+    const [page, setPage] = useState("home");
     const [status, setStatus] = useState({ state: "stopped" });
     // The most recent error, kept after the service moves on to retrying
     // ("Preparing", "Waiting for tablet") so it can still be read. Cleared
     // once a session connects or the service is paused.
     const [lastError, setLastError] = useState("");
     const [settings, setSettings] = useState(null);
+    const [systemChinese, setSystemChinese] = useState(
+        () => (navigator.language || "").toLowerCase().startsWith("zh"),
+    );
     const [slots, setSlots] = useState([
         { kind: "key_hold", mods: ["Ctrl"], key: "", mouse: "left" },
         { kind: "key_hold", mods: ["Shift"], key: "", mouse: "left" },
-        { kind: "key_tap",  mods: [],       key: "E", mouse: "left" },
+        { kind: "key_tap", mods: [], key: "E", mouse: "left" },
     ]);
-    const [saveMsg, setSaveMsg] = useState("");
+    const [saveMsg, setSaveMsg] = useState(null);
     const [elevated, setElevated] = useState(false);
     const [vddInstalled, setVddInstalled] = useState(true);
     const [vddInstalling, setVddInstalling] = useState(false);
@@ -546,13 +971,19 @@ export default function App() {
     // Skip the first auto-save pass so loading settings from disk doesn't
     // immediately round-trip them back.
     const skipNextAutoSaveRef = useRef(true);
-    // Tracks the last persisted value of run_as_admin so we only trigger the
-    // UAC relaunch on the off→on transition, not on every later save.
+    // The last persisted run_as_admin, so the UAC relaunch only happens on
+    // the off→on transition.
     const prevRunAsAdminRef = useRef(false);
 
-    // Initial load.
+    const lang = resolveLanguage(settings?.language ?? "system", systemChinese);
+    const t = useMemo(() => translator(lang), [lang]);
+    useEffect(() => {
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    }, [lang]);
+
     useEffect(() => {
         (async () => {
+            try { setSystemChinese(await invoke("system_language_is_chinese")); } catch {}
             const s = await invoke("get_settings");
             prevRunAsAdminRef.current = !!s.run_as_admin;
             setSettings(s);
@@ -566,7 +997,6 @@ export default function App() {
             try { setVddInstalled(await invoke("is_vdd_installed")); } catch {}
             try { setVmultiInstalled(await invoke("is_vmulti_installed")); } catch {}
         })();
-
         const unlistenP = listen("service-state", (ev) => setStatus(ev.payload));
         return () => { unlistenP.then((fn) => fn()).catch(() => {}); };
     }, []);
@@ -576,35 +1006,21 @@ export default function App() {
         else if (status.state === "connected" || status.state === "stopped") setLastError("");
     }, [status]);
 
-    const onInstallVdd = useCallback(async () => {
-        setVddInstalling(true);
-        setVddInstallError("");
+    const installDriver = useCallback(async (command, check, setBusy, setErr, setOk) => {
+        setBusy(true);
+        setErr("");
         try {
-            await invoke("install_vdd");
-            setVddInstalled(await invoke("is_vdd_installed"));
+            await invoke(command);
+            setOk(await invoke(check));
         } catch (e) {
-            setVddInstallError(String(e));
+            setErr(String(e));
         } finally {
-            setVddInstalling(false);
+            setBusy(false);
         }
     }, []);
 
-    const onInstallVmulti = useCallback(async () => {
-        setVmultiInstalling(true);
-        setVmultiInstallError("");
-        try {
-            await invoke("install_vmulti");
-            setVmultiInstalled(await invoke("is_vmulti_installed"));
-        } catch (e) {
-            setVmultiInstallError(String(e));
-        } finally {
-            setVmultiInstalling(false);
-        }
-    }, []);
-
-    // Persist the current settings + button bindings. Used both by the
-    // debounced auto-save effect below and by the Connect/Reconnect button to
-    // flush any in-flight changes before the service restarts.
+    // Persist the settings and button bindings. Used by the debounced
+    // auto-save and by Reconnect, which flushes pending changes first.
     const persistSettings = useCallback(async () => {
         if (!settings) return;
         const next = {
@@ -615,27 +1031,21 @@ export default function App() {
                 button_2: stateToBinding(slots[2]),
             },
         };
-        setSaveMsg("saving…");
+        setSaveMsg({ key: "saving" });
         try {
             await invoke("save_settings", { new: next });
-            setSaveMsg("saved");
+            setSaveMsg({ key: "saved" });
             const wasOn = prevRunAsAdminRef.current;
             prevRunAsAdminRef.current = !!next.run_as_admin;
-            if (next.run_as_admin && !wasOn) {
-                const e = await invoke("is_elevated");
-                if (!e) {
-                    setSaveMsg("relaunching as administrator…");
-                    await invoke("relaunch_as_admin");
-                }
+            if (next.run_as_admin && !wasOn && !(await invoke("is_elevated"))) {
+                setSaveMsg({ key: "relaunching" });
+                await invoke("relaunch_as_admin");
             }
         } catch (e) {
-            setSaveMsg("error: " + e);
+            setSaveMsg({ key: "saveFailed", error: String(e) });
         }
     }, [settings, slots]);
 
-    // Auto-save: persist any change to settings or button bindings after a
-    // short debounce. The first pass after initial load is skipped via
-    // skipNextAutoSaveRef so we don't immediately round-trip the loaded value.
     useEffect(() => {
         if (!settings) return;
         if (skipNextAutoSaveRef.current) {
@@ -646,19 +1056,15 @@ export default function App() {
         return () => clearTimeout(timer);
     }, [persistSettings, settings]);
 
-    // Clear transient "saved" / "error" messages after a few seconds. "saving…"
-    // and "relaunching…" are left alone — they get replaced by the next save's
-    // own status.
     useEffect(() => {
-        if (saveMsg === "saved" || saveMsg.startsWith("error")) {
-            const t = setTimeout(() => setSaveMsg(""), 3000);
-            return () => clearTimeout(t);
+        if (saveMsg?.key === "saved" || saveMsg?.key === "saveFailed") {
+            const timer = setTimeout(() => setSaveMsg(null), 3000);
+            return () => clearTimeout(timer);
         }
     }, [saveMsg]);
 
-    // Pause / Resume toggle for the header primary button. Resume flushes
-    // any pending debounced save before starting so a setting changed in
-    // the last <400 ms gets picked up by the new session.
+    // Pause / Resume. Resume flushes a pending save first so a setting
+    // changed in the last 400 ms reaches the new session.
     const onToggle = useCallback(async () => {
         const cur = await invoke("get_status");
         if (cur.state === "stopped") {
@@ -669,367 +1075,124 @@ export default function App() {
         }
     }, [persistSettings]);
 
-    // Save first (so the service comes back up with the latest settings),
-    // then start (if stopped) or stop+start (to re-apply settings while
-    // already running).
+    // Save, then restart the service so the settings apply now.
     const onConnect = useCallback(async () => {
         await persistSettings();
         const cur = await invoke("get_status");
-        if (cur.state !== "stopped") {
-            await invoke("stop_service");
-        }
+        if (cur.state !== "stopped") await invoke("stop_service");
         await invoke("start_service");
     }, [persistSettings]);
 
     if (!settings) {
         return (
-            <div className={styles.root}>
-                <Text>Loading…</Text>
+            <div style={{ padding: 28 }}>
+                <Text>{t("loading")}</Text>
             </div>
         );
     }
 
-    // Per-state shape of the header primary button. The button doubles as
-    // a status indicator: Pause when running (green), Resume when paused
-    // (primary blue), state-name disabled for everything transitional.
-    // The Reconnect icon button to its left is the explicit
-    // "save + stop + start" gesture and is owned separately.
-    let statusActionLabel;
-    let statusActionClass;
-    let statusActionDisabled = false;
-    switch (status.state) {
-        case "connected":
-            statusActionLabel = "Pause";
-            statusActionClass = styles.connectBtnConnected;
-            break;
-        case "listening":
-        case "disconnected":
-            statusActionLabel = "Waiting for tablet…";
-            statusActionDisabled = true;
-            break;
-        case "preparing":
-            statusActionLabel = "Preparing…";
-            statusActionDisabled = true;
-            break;
-        case "connecting":
-            statusActionLabel = "Connecting…";
-            statusActionDisabled = true;
-            break;
-        case "error":
-            // The service retries by itself; Pause stops it.
-            statusActionLabel = "Pause";
-            statusActionClass = styles.connectBtnError;
-            break;
-        case "stopped":
-            statusActionLabel = "Resume";
-            break;
-        default:
-            statusActionLabel = status.state ?? "—";
-            statusActionDisabled = true;
-            break;
-    }
-    // Reconnect icon button: only surfaces when the status button reads
-    // "Pause" (i.e., state === "connected"). That's the case where a
-    // user might want to apply pending settings changes without going
-    // through a full Pause → Resume cycle. Everywhere else the action
-    // is meaningless (transitional/error) or already covered by Resume.
-    const reconnectVisible = status.state === "connected";
-    const vddResolution = settings.vdd_resolution ?? DEFAULT_RESOLUTION;
-    const selectedResolution = resolutionKey(vddResolution);
-    const setVddResolution = (next) => {
-        setSettings({ ...settings, vdd_resolution: next });
-    };
-    const topology = settings.topology ?? "extend";
-    const isExtend = topology === "extend";
-    const isDuplicate = topology === "duplicate";
-    const screenOff = settings.screen_off === true;
-    const showEncoder = !(isDuplicate && screenOff);
+    const ph = phase(status);
+    const shortState = {
+        connected: t("stateConnected"),
+        waiting: t("stateWaiting"),
+        preparing: t("statePreparing"),
+        connecting: t("stateConnecting"),
+        stopped: t("stateStopped"),
+        error: t("stateError"),
+    }[ph];
 
-    return (
-        <div className={styles.root}>
-            <header className={styles.header}>
-                <Title3 className={styles.title}>Penflow</Title3>
-                <span className={styles.statusDetail} title={statusDescription(status)}>
-                    {statusDescription(status)}
-                </span>
-                {reconnectVisible && (
-                    <Tooltip
-                        content="Reconnect — save settings and restart the session"
-                        relationship="description"
-                        withArrow
-                    >
-                        <Button
-                            appearance="subtle"
-                            icon={<ReconnectIcon />}
-                            onClick={onConnect}
-                            className={styles.reconnectIconBtn}
-                            aria-label="Reconnect"
-                        />
-                    </Tooltip>
-                )}
-                <Button
-                    appearance="primary"
-                    onClick={onToggle}
-                    disabled={statusActionDisabled}
-                    className={statusActionClass}
-                >
-                    {statusActionLabel}
-                </Button>
-            </header>
-
-            {lastError && (
-                <MessageBar intent="error">
-                    <MessageBarBody>
-                        <MessageBarTitle>{status.state === "error" ? "Error" : "Last error"}</MessageBarTitle>
-                        <span style={{ whiteSpace: "normal", wordBreak: "break-word" }}>{lastError}</span>
-                    </MessageBarBody>
-                </MessageBar>
-            )}
-
+    const Banners = () => (
+        <>
             {!vddInstalled && (
                 <MessageBar intent={vddInstallError ? "error" : "warning"}>
                     <MessageBarBody>
-                        <MessageBarTitle>
-                            {vddInstallError ? "VDD install failed" : "Virtual Display Driver not installed"}
-                        </MessageBarTitle>
-                        {vddInstallError
-                            ? vddInstallError
-                            : "Penflow needs the bundled Virtual Display Driver to capture an extended monitor instead of mirroring your desktop. Click Install — UAC will prompt once."}
+                        <MessageBarTitle>{vddInstallError ? t("vddFailed") : t("vddMissing")}</MessageBarTitle>
+                        <span className={styles.wrap}>{vddInstallError || t("vddMissingBody")}</span>
                     </MessageBarBody>
                     <MessageBarActions>
-                        {vddInstalling
-                            ? <Spinner size="tiny" label="Installing…" />
-                            : <Button appearance="primary" onClick={onInstallVdd}>
-                                Install VDD
-                              </Button>}
+                        {vddInstalling ? (
+                            <Spinner size="tiny" label={t("installing")} />
+                        ) : (
+                            <Button
+                                appearance="primary"
+                                onClick={() =>
+                                    installDriver("install_vdd", "is_vdd_installed",
+                                        setVddInstalling, setVddInstallError, setVddInstalled)}
+                            >
+                                {t("install")}
+                            </Button>
+                        )}
                     </MessageBarActions>
                 </MessageBar>
             )}
-
             {!vmultiInstalled && (
                 <MessageBar intent={vmultiInstallError ? "error" : "warning"}>
                     <MessageBarBody>
-                        <MessageBarTitle>
-                            {vmultiInstallError ? "Pen driver install failed" : "Pen driver not installed"}
-                        </MessageBarTitle>
-                        {vmultiInstallError
-                            ? vmultiInstallError
-                            : "The bundled VMulti pen driver is missing, so the pen goes through Windows' synthetic pointer instead. Drawing apps handle that poorly: Krita misses some strokes, and positions are less precise. The installer normally sets the driver up; click Install if that step was skipped or blocked. UAC will prompt once."}
+                        <MessageBarTitle>{vmultiInstallError ? t("penFailed") : t("penMissing")}</MessageBarTitle>
+                        <span className={styles.wrap}>{vmultiInstallError || t("penMissingBody")}</span>
                     </MessageBarBody>
                     <MessageBarActions>
-                        {vmultiInstalling
-                            ? <Spinner size="tiny" label="Installing…" />
-                            : <Button appearance="primary" onClick={onInstallVmulti}>
-                                Install Pen Driver
-                              </Button>}
+                        {vmultiInstalling ? (
+                            <Spinner size="tiny" label={t("installing")} />
+                        ) : (
+                            <Button
+                                appearance="primary"
+                                onClick={() =>
+                                    installDriver("install_vmulti", "is_vmulti_installed",
+                                        setVmultiInstalling, setVmultiInstallError, setVmultiInstalled)}
+                            >
+                                {t("install")}
+                            </Button>
+                        )}
                     </MessageBarActions>
                 </MessageBar>
             )}
+        </>
+    );
 
-            <section className={styles.card}>
-                <Subtitle2 className={styles.cardTitle}>Display config</Subtitle2>
-                <Field label="Display mode" orientation="horizontal" className={styles.row}>
-                    <Dropdown
-                        value={isDuplicate ? "Duplicate" : "Extend"}
-                        selectedOptions={[topology]}
-                        onOptionSelect={(_, d) => setSettings({ ...settings, topology: d.optionValue })}
+    const Footer = () => (
+        <div className={styles.footer}>
+            {vddInstalled && (
+                <span className={styles.footerItem}><CheckIcon />{t("vddOk")}</span>
+            )}
+            {vmultiInstalled && (
+                <span className={styles.footerItem}><CheckIcon />{t("penOk")}</span>
+            )}
+            <span className={styles.footerEnd}>
+                {saveMsg ? t(saveMsg.key, { error: saveMsg.error }) : t("autosave")}
+            </span>
+        </div>
+    );
+
+    const ctx = {
+        t, styles, status, settings, setSettings, slots, setSlots, lastError,
+        elevated, onToggle, onConnect, Banners, Footer,
+    };
+    const current = PAGES.find((p) => p.id === page) ?? PAGES[0];
+
+    return (
+        <div className={styles.shell}>
+            <nav className={styles.rail} aria-label="Penflow">
+                {PAGES.map(({ id, label, Icon }) => (
+                    <button
+                        key={id}
+                        type="button"
+                        aria-current={page === id ? "page" : undefined}
+                        className={mergeClasses(styles.navItem, page === id && styles.navItemOn)}
+                        onClick={() => setPage(id)}
                     >
-                        <Option value="extend">Extend (separate desktop)</Option>
-                        <Option value="duplicate">Duplicate primary</Option>
-                    </Dropdown>
-                </Field>
-                {isExtend && (
-                    <Field label="Virtual display" className={styles.resolutionField}>
-                        <div className={styles.resolutionControl}>
-                            <Dropdown
-                                className={styles.resolutionDropdown}
-                                value={resolutionLabel(vddResolution)}
-                                selectedOptions={[selectedResolution]}
-                                onOptionSelect={(_, d) => {
-                                    if (d.optionValue === "custom") return;
-                                    const preset = RESOLUTION_PRESETS.find((p) => p.key === d.optionValue);
-                                    if (preset) {
-                                        setVddResolution({ width: preset.width, height: preset.height });
-                                    }
-                                }}
-                            >
-                                {RESOLUTION_PRESETS.map((p) => (
-                                    <Option key={p.key} value={p.key}>{p.label}</Option>
-                                ))}
-                                <Option value="custom">Custom</Option>
-                            </Dropdown>
-                            <div className={styles.resolutionInputs}>
-                                <SpinButton
-                                    aria-label="Virtual display width"
-                                    className={styles.resolutionSpin}
-                                    value={vddResolution.width}
-                                    min={640}
-                                    max={7680}
-                                    step={2}
-                                    onChange={(_, d) => {
-                                        const value = numericSpinValue(d);
-                                        if (value !== null) {
-                                            setVddResolution({ ...vddResolution, width: value });
-                                        }
-                                    }}
-                                />
-                                <Caption1 className={styles.resolutionSeparator}>×</Caption1>
-                                <SpinButton
-                                    aria-label="Virtual display height"
-                                    className={styles.resolutionSpin}
-                                    value={vddResolution.height}
-                                    min={480}
-                                    max={4320}
-                                    step={2}
-                                    onChange={(_, d) => {
-                                        const value = numericSpinValue(d);
-                                        if (value !== null) {
-                                            setVddResolution({ ...vddResolution, height: value });
-                                        }
-                                    }}
-                                />
-                            </div>
-                        </div>
-                    </Field>
-                )}
-                {isDuplicate && (
-                    <>
-                        <Caption1 className={styles.hint}>
-                            Streaming your primary monitor directly. The virtual-display driver and resolution settings are bypassed in this mode.
-                        </Caption1>
-                        <div className={styles.row}>
-                            <span className={styles.rowLabel} title="Pen-tablet mode: tablet panel goes dark, capture/encode is skipped on the PC, and pen + touch still draw on your primary monitor like a Wacom Intuos. Saves CPU/GPU and tablet battery. Takes effect after the next reconnect.">
-                                Screen off (pen tablet only)
-                            </span>
-                            <Switch
-                                checked={screenOff}
-                                onChange={(_, d) => setSettings({ ...settings, screen_off: d.checked })}
-                            />
-                        </div>
-                        {screenOff && (
-                            <Caption1 className={styles.hint}>
-                                No video is sent — the encoder and capture pipeline are stopped. Pen and touch still work; the tablet behaves like an input-only Wacom Intuos.
-                            </Caption1>
-                        )}
-                        <div className={styles.row}>
-                            <span className={styles.rowLabel} title="Drop all hand-gesture / touch contacts server-side so palm-resting on the tablet doesn't trigger taps or scrolls on the PC. Pen input is unaffected. Takes effect after the next reconnect.">
-                                Disable hand gestures
-                            </span>
-                            <Switch
-                                checked={settings.disable_touch === true}
-                                onChange={(_, d) => setSettings({ ...settings, disable_touch: d.checked })}
-                            />
-                        </div>
-                        {settings.disable_touch === true && (
-                            <Caption1 className={styles.hint}>
-                                Touch and multi-finger gestures from the tablet are ignored by the PC. Only pen input drives the cursor.
-                            </Caption1>
-                        )}
-                    </>
-                )}
-                {showEncoder && (
-                    <>
-                        <Subtitle2 className={styles.subCardTitle}>Encoder</Subtitle2>
-                        <Field label="Bitrate (Mbps)" orientation="horizontal" className={styles.row}>
-                            <SpinButton
-                                value={Math.round(settings.bitrate_bps / 1_000_000)}
-                                min={5}
-                                max={500}
-                                step={5}
-                                onChange={(_, d) => {
-                                    const v = d.value ?? Number(d.displayValue);
-                                    if (Number.isFinite(v)) {
-                                        setSettings({ ...settings, bitrate_bps: v * 1_000_000 });
-                                    }
-                                }}
-                            />
-                        </Field>
-                        <Field label="Frame rate" orientation="horizontal" className={styles.row}>
-                            <Dropdown
-                                value={`${settings.fps} fps`}
-                                selectedOptions={[String(settings.fps)]}
-                                onOptionSelect={(_, d) => setSettings({ ...settings, fps: Number(d.optionValue) })}
-                            >
-                                <Option value="60">60 fps</Option>
-                                <Option value="90">90 fps</Option>
-                                <Option value="120">120 fps</Option>
-                            </Dropdown>
-                        </Field>
-                        <Field label="Codec" orientation="horizontal" className={styles.row}>
-                            <Dropdown
-                                value={settings.codec === "hevc" ? "HEVC" : "H.264"}
-                                selectedOptions={[settings.codec]}
-                                onOptionSelect={(_, d) => setSettings({ ...settings, codec: d.optionValue })}
-                            >
-                                <Option value="hevc">HEVC</Option>
-                                <Option value="h264">H.264</Option>
-                            </Dropdown>
-                        </Field>
-                    </>
-                )}
-            </section>
-
-            <section className={styles.card}>
-                <Subtitle2 className={styles.cardTitle}>System</Subtitle2>
-                <div className={styles.row}>
-                    <span className={styles.rowLabel} title="Add Penflow to your Windows logon">
-                        Start with Windows
-                    </span>
-                    <Switch
-                        checked={settings.autostart}
-                        onChange={(_, d) => setSettings({ ...settings, autostart: d.checked })}
-                    />
-                </div>
-                <div className={styles.row}>
-                    <span className={styles.rowLabel} title="Required for injecting input into elevated apps">
-                        Run as administrator
-                    </span>
-                    <Switch
-                        checked={settings.run_as_admin}
-                        onChange={(_, d) => setSettings({ ...settings, run_as_admin: d.checked })}
-                    />
-                </div>
-                <div className={styles.row}>
-                    <span className={styles.rowLabel} title="Show the latency HUD overlay on the tablet. Takes effect after the next reconnect.">
-                        Show tablet HUD overlay
-                    </span>
-                    <Switch
-                        checked={settings.hud_enabled !== false}
-                        onChange={(_, d) => setSettings({ ...settings, hud_enabled: d.checked })}
-                    />
-                </div>
-                <Caption1 style={{ color: tokens.colorNeutralForeground4 }}>
-                    {elevated ? "Currently running as administrator" : "Currently running unelevated"}
-                </Caption1>
-            </section>
-
-            <section className={styles.card}>
-                <Subtitle2 className={styles.cardTitle}>Pen buttons</Subtitle2>
-                <Caption1 className={styles.hint}>
-                    Click the key field then press the combination you want to bind.
-                </Caption1>
-                {[
-                    { label: "Barrel button 1", idx: 0 },
-                    { label: "Barrel button 2", idx: 1 },
-                    { label: "Tertiary",        idx: 2 },
-                ].map(({ label, idx }) => (
-                    <BindingRow
-                        key={idx}
-                        label={label}
-                        slot={slots[idx]}
-                        onChange={(next) => {
-                            const ns = [...slots];
-                            ns[idx] = next;
-                            setSlots(ns);
-                        }}
-                        styles={styles}
-                    />
+                        <Icon />
+                        {t(label)}
+                    </button>
                 ))}
-            </section>
-
-            <footer className={styles.footer}>
-                <span className={styles.saveStatus}>{saveMsg}</span>
-            </footer>
+                <div className={styles.railStatus} title={shortState}>
+                    <span className={styles.dot} style={{ backgroundColor: PHASE_COLOR[ph] }} />
+                    {shortState}
+                </div>
+            </nav>
+            <main className={styles.main}>
+                <current.Page ctx={ctx} />
+            </main>
         </div>
     );
 }

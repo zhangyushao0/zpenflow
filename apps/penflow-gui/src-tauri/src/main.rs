@@ -47,11 +47,56 @@ fn get_settings(state: tauri::State<'_, AppState>) -> Settings {
     state.settings.read().expect("settings poisoned").clone()
 }
 
+/// The tray menu's items, kept to relabel them when the language changes.
+struct TrayItems {
+    show: tauri::menu::MenuItem<tauri::Wry>,
+    quit: tauri::menu::MenuItem<tauri::Wry>,
+}
+
+/// Tray menu labels: (show, quit).
+fn tray_labels(chinese: bool) -> (&'static str, &'static str) {
+    if chinese {
+        ("显示 Penflow", "退出 Penflow")
+    } else {
+        ("Show Penflow", "Quit Penflow")
+    }
+}
+
+/// Whether Windows' display language is Chinese (for `language: system`).
 #[tauri::command]
-fn save_settings(state: tauri::State<'_, AppState>, new: Settings) -> Result<(), String> {
+fn system_language_is_chinese() -> bool {
+    settings::system_language_is_chinese()
+}
+
+/// Open %APPDATA%\Penflow\logs in Explorer.
+#[tauri::command]
+fn open_log_folder() -> Result<(), String> {
+    let dir = penflow_server::logfile::default_dir().ok_or("APPDATA is not set")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::process::Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    new: Settings,
+) -> Result<(), String> {
     settings::validate(&new)?;
     settings::save(&new).map_err(|e| e.to_string())?;
+    let old_language = state.settings.read().expect("settings poisoned").language;
     *state.settings.write().expect("settings poisoned") = new.clone();
+    if new.language != old_language {
+        if let Some(items) = app.try_state::<TrayItems>() {
+            let (show, quit) = tray_labels(new.language.is_chinese());
+            let _ = items.show.set_text(show);
+            let _ = items.quit.set_text(quit);
+        }
+    }
 
     // Apply OS-level side-effects of the (run_as_admin × autostart)
     // matrix immediately. The other settings (bitrate / fps / bindings)
@@ -426,6 +471,7 @@ fn main() -> std::process::ExitCode {
         })
         .setup({
             let service = Arc::clone(&service);
+            let settings = Arc::clone(&settings);
             move |app| {
                 // Apply Win11 Mica to the main window. Falls back silently
                 // on Win10 or older where Mica isn't supported (apply_mica
@@ -456,9 +502,19 @@ fn main() -> std::process::ExitCode {
                 // System tray. Left-click toggles window visibility;
                 // menu has explicit "Show" + "Quit". Quit exits the app
                 // which fires RunEvent::ExitRequested → svc.stop().
-                let tray_show = MenuItemBuilder::with_id("show", "Show Penflow").build(app)?;
+                let chinese = settings
+                    .read()
+                    .expect("settings poisoned")
+                    .language
+                    .is_chinese();
+                let (show_label, quit_label) = tray_labels(chinese);
+                let tray_show = MenuItemBuilder::with_id("show", show_label).build(app)?;
                 let tray_separator = PredefinedMenuItem::separator(app)?;
-                let tray_quit = MenuItemBuilder::with_id("quit", "Quit Penflow").build(app)?;
+                let tray_quit = MenuItemBuilder::with_id("quit", quit_label).build(app)?;
+                app.manage(TrayItems {
+                    show: tray_show.clone(),
+                    quit: tray_quit.clone(),
+                });
                 let tray_menu = MenuBuilder::new(app)
                     .items(&[&tray_show, &tray_separator, &tray_quit])
                     .build()?;
@@ -533,6 +589,8 @@ fn main() -> std::process::ExitCode {
             install_vdd,
             is_vmulti_installed,
             install_vmulti,
+            system_language_is_chinese,
+            open_log_folder,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Penflow GUI");

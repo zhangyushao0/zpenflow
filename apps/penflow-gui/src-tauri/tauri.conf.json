@@ -12,10 +12,10 @@
         "windows": [
             {
                 "title": "Penflow",
-                "width": 720,
-                "height": 720,
-                "minWidth": 640,
-                "minHeight": 640,
+                "width": 900,
+                "height": 620,
+                "minWidth": 760,
+                "minHeight": 540,
                 "resizable": true,
                 "fullscreen": false,
                 "decorations": true,

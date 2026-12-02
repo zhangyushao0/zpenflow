@@ -61,6 +61,10 @@ pub struct Settings {
     /// interpreting fingers as taps. Pen samples are unaffected.
     #[serde(default)]
     pub disable_touch: bool,
+    /// Language of the window and the tray menu. `System` follows the
+    /// Windows display language (Chinese if it is Chinese, else English).
+    #[serde(default)]
+    pub language: Language,
 }
 
 fn default_hud_enabled() -> bool {
@@ -81,8 +85,43 @@ impl Default for Settings {
             topology: TopologyMode::default(),
             screen_off: false,
             disable_touch: false,
+            language: Language::default(),
         }
     }
+}
+
+/// UI language. See `Settings::language`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    System,
+    En,
+    Zh,
+}
+
+impl Language {
+    /// Whether the UI shows Chinese: chosen, or `System` on a Windows
+    /// whose display language is Chinese.
+    pub fn is_chinese(self) -> bool {
+        match self {
+            Language::Zh => true,
+            Language::En => false,
+            Language::System => system_language_is_chinese(),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn system_language_is_chinese() -> bool {
+    // LANG_CHINESE = 0x04 in the primary-language bits of the LANGID.
+    let langid = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    langid & 0x3ff == 0x04
+}
+
+#[cfg(not(windows))]
+pub fn system_language_is_chinese() -> bool {
+    false
 }
 
 /// VDD-on (Extend) vs. VDD-off (Duplicate). See `Settings::topology`.

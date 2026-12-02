@@ -1,0 +1,26 @@
+<!doctype html>
+<!--
+  The GUI in a plain browser, against a fake backend (preview/mock.js), to
+  look at layouts and states without the app or a tablet. `npm run dev`,
+  then open http://localhost:5173/preview.html?state=connected&lang=zh
+  Parameters: state (connected | listening | connecting | preparing |
+  stopped | error), lang (en | zh | system), mode (extend | duplicate),
+  vdd=0 / pen=0 (driver missing), page (home | display | pen | system).
+  Not part of the build: Vite bundles index.html only.
+-->
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Penflow preview</title>
+    <style>
+        /* Stands in for the dark Mica backdrop of the real window. */
+        html { background: #202020; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    <script type="module" src="/preview/mock.js"></script>
+    <script type="module" src="/src/main.jsx"></script>
+</body>
+</html>
