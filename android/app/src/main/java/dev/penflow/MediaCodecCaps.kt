@@ -1,6 +1,8 @@
 package dev.penflow
 
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
+import android.os.Build
 import android.util.Log
 
 /**
@@ -20,8 +22,7 @@ object MediaCodecCaps {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         for (info in list.codecInfos) {
             if (info.isEncoder) continue
-            // isHardwareAccelerated is API 29+; the MovinkPad is API 35
-            if (!info.isHardwareAccelerated) continue
+            if (!isHardware(info.name, info)) continue
             for (mime in info.supportedTypes) {
                 when (mime.lowercase()) {
                     "video/avc"  -> caps = caps or Protocol.CODEC_CAPS_H264
@@ -35,5 +36,18 @@ object MediaCodecCaps {
             "HEVC=${caps and Protocol.CODEC_CAPS_HEVC != 0}, " +
             "AV1=${caps and Protocol.CODEC_CAPS_AV1 != 0})")
         return caps
+    }
+
+    /** `isHardwareAccelerated` exists from Android 10 (API 29); minSdk is
+     *  28, where calling it crashes with NoSuchMethodError at launch. On
+     *  Android 9 go by the name: the platform's software codecs are
+     *  `OMX.google.*` (and `c2.android.*` on later builds). */
+    private fun isHardware(name: String, info: MediaCodecInfo): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.isHardwareAccelerated
+        else !isSoftwareCodecName(name)
+
+    fun isSoftwareCodecName(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("omx.google.") || n.startsWith("c2.android.")
     }
 }

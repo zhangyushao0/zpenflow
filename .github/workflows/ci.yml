@@ -124,7 +124,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest assembleDebug --console=plain
+          ./gradlew testDebugUnitTest lintDebug assembleDebug --console=plain
 
       - name: Upload test reports on failure
         if: failure()
