@@ -67,11 +67,14 @@
 
         <!-- Install: devcon adds the driver to the store AND creates
              the `pentablet\hid` device node, which makes Windows
-             enumerate our virtual digitizer immediately (no reboot). -->
+             enumerate our virtual digitizer immediately (no reboot).
+             Only when `devcon find` reports no such device: install
+             always creates a new node, so every repair used to add
+             another virtual pen. -->
         <CustomAction
             Id="PenflowInstallVmulti"
             Directory="INSTALLDIR"
-            ExeCommand='"[INSTALLDIR]vmulti\devcon.exe" install "[INSTALLDIR]vmulti\vmulti.inf" "pentablet\hid"'
+            ExeCommand='cmd.exe /d /s /c ""[INSTALLDIR]vmulti\devcon.exe" find "pentablet\hid" | "%SystemRoot%\System32\findstr.exe" /c:"No matching" >nul &amp;&amp; "[INSTALLDIR]vmulti\devcon.exe" install "[INSTALLDIR]vmulti\vmulti.inf" "pentablet\hid""'
             Execute="deferred"
             Impersonate="no"
             Return="ignore" />
