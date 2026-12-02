@@ -77,11 +77,16 @@
              our resources at `[INSTALLDIR]vdd\` (the resources object
              in tauri.conf.json maps each file to "vdd/<name>"). devcon
              needs admin (Impersonate="no" + deferred → runs as SYSTEM,
-             which is sufficient). -->
+             which is sufficient).
+
+             `devcon install` always creates a NEW root device node, so it
+             only runs when `devcon find` reports none. Unconditionally,
+             every repair (msiexec /fa, "Repair" in Settings) added another
+             virtual display device; a repair still recreates a missing one. -->
         <CustomAction
             Id="PenflowInstallVdd"
             Directory="INSTALLDIR"
-            ExeCommand='"[INSTALLDIR]vdd\devcon.exe" install "[INSTALLDIR]vdd\MttVDD.inf" "Root\MttVDD"'
+            ExeCommand='cmd.exe /d /s /c ""[INSTALLDIR]vdd\devcon.exe" find "Root\MttVDD" | "%SystemRoot%\System32\findstr.exe" /c:"No matching" >nul &amp;&amp; "[INSTALLDIR]vdd\devcon.exe" install "[INSTALLDIR]vdd\MttVDD.inf" "Root\MttVDD""'
             Execute="deferred"
             Impersonate="no"
             Return="ignore" />
