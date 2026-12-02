@@ -48,6 +48,7 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
 ] }
 windows-core = "0.62"
 windows-collections = "0.3"

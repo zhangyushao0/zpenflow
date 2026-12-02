@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Dxgi::{
         DXGI_FORMAT_R8G8B8A8_UNORM,
     },
     IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
 
@@ -49,7 +49,9 @@ pub struct DxgiCapturer {
     /// The D3D11 context whose device backs this duplication. The output
     /// MUST belong to the same adapter as `ctx.adapter` — checked in `new`.
     ctx: D3d11Context,
-    duplication: IDXGIOutputDuplication,
+    /// `None` between releasing a lost duplication and opening its
+    /// replacement (see [`DxgiCapturer::reinit`]).
+    duplication: Option<IDXGIOutputDuplication>,
     /// Size and rotation of the frames this duplication delivers, from
     /// `DXGI_OUTDUPL_DESC`. On a rotated output the frames come in the
     /// display mode's unrotated orientation, so this differs from the
@@ -71,6 +73,12 @@ pub struct DxgiCapturer {
 /// How often to try reopening duplication while the secure desktop (lock
 /// screen, UAC prompt, Ctrl+Alt+Del) is up.
 const REOPEN_RETRY: Duration = Duration::from_millis(250);
+
+/// After this many losses without a frame, wait [`LOSS_BACKOFF`] before
+/// each reopen, so a duplication that is lost right after every reopen
+/// isn't recreated hundreds of times a second.
+const LOSS_BACKOFF_AFTER: u32 = 10;
+const LOSS_BACKOFF: Duration = Duration::from_millis(10);
 
 /// Errors from reopening duplication that go away by themselves. While the
 /// secure desktop is shown (UAC prompt, lock screen, Ctrl+Alt+Del) a user
@@ -137,8 +145,19 @@ impl LossTracker {
         *self = Self::default();
     }
 
-    pub fn keeps_losing(&self) -> bool {
+    /// At least [`Self::LIMIT`] losses, the first of them no longer than
+    /// [`Self::WINDOW`] ago. A burst that ended earlier (and was never
+    /// followed by a frame because nothing changed on screen) doesn't count.
+    pub fn keeps_losing(&self, now: Instant) -> bool {
         self.count >= Self::LIMIT
+            && self
+                .since
+                .is_some_and(|t| now.duration_since(t) <= Self::WINDOW)
+    }
+
+    /// Forget the losses so far.
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 
     pub fn count(&self) -> u32 {
@@ -208,13 +227,11 @@ impl<'a> AcquiredFrame<'a> {
         let mut buf = vec![0u8; needed as usize];
         let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
         let mut required: u32 = 0;
+        let Some(dup) = self.capturer.duplication.as_ref() else {
+            return Ok(None);
+        };
         unsafe {
-            self.capturer.duplication.GetFramePointerShape(
-                needed,
-                buf.as_mut_ptr() as *mut _,
-                &mut required,
-                &mut info,
-            )?;
+            dup.GetFramePointerShape(needed, buf.as_mut_ptr() as *mut _, &mut required, &mut info)?;
         }
         // The buffer may not be entirely filled — `required` is the actual
         // payload length when smaller than `needed`. Truncate so decode
@@ -238,7 +255,9 @@ impl<'a> AcquiredFrame<'a> {
 impl Drop for AcquiredFrame<'_> {
     fn drop(&mut self) {
         if self.capturer.frame_held {
-            let _ = unsafe { self.capturer.duplication.ReleaseFrame() };
+            if let Some(dup) = &self.capturer.duplication {
+                let _ = unsafe { dup.ReleaseFrame() };
+            }
             self.capturer.frame_held = false;
         }
     }
@@ -275,7 +294,7 @@ impl DxgiCapturer {
             mode,
             monitor,
             ctx,
-            duplication,
+            duplication: Some(duplication),
             frame_held: false,
             display_required: false,
             losses: LossTracker::default(),
@@ -287,7 +306,12 @@ impl DxgiCapturer {
     /// (see [`LossTracker`])? Then it won't work on this system and the
     /// caller should capture another way.
     pub fn keeps_losing_access(&self) -> bool {
-        self.losses.keeps_losing()
+        self.losses.keeps_losing(Instant::now())
+    }
+
+    /// Forget earlier losses, e.g. those while the secure desktop was up.
+    pub fn forget_losses(&mut self) {
+        self.losses.reset();
     }
 
     pub fn losses_without_frame(&self) -> u32 {
@@ -333,7 +357,9 @@ impl DxgiCapturer {
         if self.frame_held {
             // Defensive: previous AcquiredFrame must have been dropped. If we
             // ever see this, fix the caller — DDA refuses re-acquire otherwise.
-            let _ = unsafe { self.duplication.ReleaseFrame() };
+            if let Some(dup) = &self.duplication {
+                let _ = unsafe { dup.ReleaseFrame() };
+            }
             self.frame_held = false;
         }
 
@@ -362,14 +388,17 @@ impl DxgiCapturer {
             }
         }
 
+        let Some(dup) = &self.duplication else {
+            // Released, and its replacement couldn't be opened yet.
+            let now = Instant::now();
+            self.reopen = Some((now + REOPEN_RETRY, now));
+            return Ok(None);
+        };
         let timeout_ms = clamp_timeout_ms(timeout);
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
 
-        let r = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-        };
+        let r = unsafe { dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
 
         match r {
             Ok(()) => {
@@ -394,6 +423,7 @@ impl DxgiCapturer {
             Err(e)
                 if e.code() == DXGI_ERROR_ACCESS_LOST
                     || e.code() == DXGI_ERROR_ACCESS_DENIED
+                    || e.code() == DXGI_ERROR_INVALID_CALL
                     || e.code() == DXGI_STATUS_OCCLUDED =>
             {
                 // Transparent reinit: another fullscreen app stole the
@@ -401,7 +431,21 @@ impl DxgiCapturer {
                 // secure desktop is up (UAC prompt, lock screen), reopening
                 // fails until it goes away: keep the session and retry
                 // instead of ending it. Other failures end the session.
+                //
+                // Intel's driver (Iris Xe, Windows 11) reports the switch to
+                // the lock screen as DXGI_ERROR_INVALID_CALL rather than
+                // ACCESS_LOST; the duplication is just as dead.
+                if e.code() == DXGI_ERROR_INVALID_CALL {
+                    eprintln!(
+                        "[dxgi] AcquireNextFrame on {}: invalid call (0x887A0001); reopening",
+                        self.monitor.device_name
+                    );
+                }
                 self.losses.lost(Instant::now());
+                if self.losses.count() > LOSS_BACKOFF_AFTER {
+                    // Lost again and again: don't reopen in a tight loop.
+                    std::thread::sleep(LOSS_BACKOFF.min(timeout));
+                }
                 match self.reinit() {
                     Ok(()) => Ok(None),
                     Err(e) if is_temporary_reopen_failure(&e) => {
@@ -417,7 +461,9 @@ impl DxgiCapturer {
                     Err(e) => Err(e),
                 }
             }
-            Err(e) => Err(EngineError::Win32(e)),
+            Err(e) => Err(Err::<(), _>(e)
+                .api("IDXGIOutputDuplication::AcquireNextFrame")
+                .unwrap_err()),
         }
     }
 
@@ -433,14 +479,22 @@ impl DxgiCapturer {
     /// picture.
     pub fn reinit(&mut self) -> EngineResult<()> {
         if self.frame_held {
-            let _ = unsafe { self.duplication.ReleaseFrame() };
+            if let Some(dup) = &self.duplication {
+                let _ = unsafe { dup.ReleaseFrame() };
+            }
             self.frame_held = false;
         }
+        // Release the lost duplication before opening a new one. Opened
+        // while the old one was still alive, the new one kept losing access
+        // after a lock screen or UAC prompt and never delivered a frame
+        // (desktop PC with an NVIDIA GPU, laptop with an Intel GPU).
+        self.duplication = None;
         let output = self.monitor.find_current_output()?.ok_or_else(|| {
             EngineError::DisplayChanged(format!("{} was disconnected", self.monitor.device_name))
         })?;
-        self.duplication = create_duplication(&output, &self.ctx)?;
-        let now = DuplicationMode::of(&self.duplication);
+        let dup = create_duplication(&output, &self.ctx)?;
+        let now = DuplicationMode::of(&dup);
+        self.duplication = Some(dup);
         if let Some(why) = self.mode.change_to(&now) {
             return Err(EngineError::DisplayChanged(format!(
                 "{}: {why}",
@@ -454,7 +508,9 @@ impl DxgiCapturer {
 impl Drop for DxgiCapturer {
     fn drop(&mut self) {
         if self.frame_held {
-            let _ = unsafe { self.duplication.ReleaseFrame() };
+            if let Some(dup) = &self.duplication {
+                let _ = unsafe { dup.ReleaseFrame() };
+            }
         }
         if self.display_required {
             let _ = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
@@ -619,10 +675,11 @@ mod tests {
         let start = Instant::now();
         // The GPU-partition VM: a loss every millisecond, never a frame.
         for i in 0..LossTracker::LIMIT {
-            assert!(!t.keeps_losing(), "after {i} losses");
-            t.lost(start + Duration::from_millis(i as u64));
+            let now = start + Duration::from_millis(i as u64);
+            assert!(!t.keeps_losing(now), "after {i} losses");
+            t.lost(now);
         }
-        assert!(t.keeps_losing());
+        assert!(t.keeps_losing(start + Duration::from_millis(LossTracker::LIMIT as u64)));
     }
 
     #[test]
@@ -632,18 +689,37 @@ mod tests {
         // Many losses, but a frame in between each few (fullscreen apps
         // coming and going): never a storm.
         for i in 0..(LossTracker::LIMIT * 4) {
-            t.lost(start + Duration::from_millis(i as u64));
+            let now = start + Duration::from_millis(i as u64);
+            t.lost(now);
             if i % 3 == 2 {
                 t.frame();
             }
-            assert!(!t.keeps_losing());
+            assert!(!t.keeps_losing(now));
         }
         // Losses spread out so the window keeps restarting: no storm.
         let mut t = LossTracker::default();
+        let mut now = start;
         for i in 0..(LossTracker::LIMIT * 2) {
-            t.lost(start + LossTracker::WINDOW * i + Duration::from_millis(1));
+            now = start + LossTracker::WINDOW * i + Duration::from_millis(1);
+            t.lost(now);
         }
-        assert!(!t.keeps_losing());
+        assert!(!t.keeps_losing(now));
+    }
+
+    #[test]
+    fn a_burst_that_ended_is_not_a_storm() {
+        // A real PC after a UAC prompt: a burst of losses, then nothing
+        // changes on screen, so no frame resets the count. Once the burst
+        // is older than the window it no longer means duplication is broken.
+        let mut t = LossTracker::default();
+        let start = Instant::now();
+        for i in 0..LossTracker::LIMIT {
+            t.lost(start + Duration::from_millis(i as u64));
+        }
+        assert!(t.keeps_losing(start + Duration::from_millis(100)));
+        assert!(!t.keeps_losing(start + LossTracker::WINDOW + Duration::from_millis(1)));
+        t.reset();
+        assert!(!t.keeps_losing(start + Duration::from_millis(100)));
     }
 
     #[test]
