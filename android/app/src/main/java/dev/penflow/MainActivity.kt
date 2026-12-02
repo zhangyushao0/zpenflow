@@ -60,6 +60,7 @@ class MainActivity : Activity() {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 currentSurface = holder.surface
                 Log.i(TAG, "surface ready ${surfaceView.width}x${surfaceView.height}")
+                if (::client.isInitialized) client.onSurfaceReady(holder.surface)
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, fmt: Int, w: Int, h: Int) {
@@ -68,6 +69,7 @@ class MainActivity : Activity() {
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 currentSurface = null
+                if (::client.isInitialized) client.onSurfaceLost()
             }
         })
 
@@ -127,11 +129,18 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        client.connect(detectDeviceCaps())
+        // Back within the grace period: the session never ended.
+        client.cancelPendingDisconnect()
+        if (!client.isRunning) client.connect(detectDeviceCaps())
     }
 
     override fun onStop() {
-        client.disconnect()
+        // The tablet's screen turned off (or another app came to the
+        // front). Ending the session right away removed the PC's virtual
+        // display, and Windows moved its windows to the main screen; a
+        // short sleep now keeps the session, and the video resumes with a
+        // keyframe when the screen comes back.
+        client.disconnectAfter(SLEEP_GRACE_MS)
         super.onStop()
     }
 
@@ -292,5 +301,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val TAG = "MainActivity"
+        /** How long the session survives the screen being off. */
+        private const val SLEEP_GRACE_MS = 5 * 60_000L
     }
 }
