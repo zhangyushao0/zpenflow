@@ -10,16 +10,6 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 
-// API level constants for Surface.setFrameRate (declared inline so the file
-// builds on min-SDK without a separate compatibility shim).
-private const val FRAME_RATE_COMPATIBILITY_FIXED_SOURCE = 1
-// `CHANGE_FRAME_RATE_ALWAYS` (API 31+) tells SurfaceFlinger to switch the
-// panel mode immediately and skip the seamless-only check. We're streaming
-// to a pen display where consistency > seamlessness, and Android's default
-// (`CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS`, value 0) sometimes refuses the
-// rate change on MovinkPad's panel modes — leaving us at whatever the
-// panel happened to be running at, which voids the FIXED_SOURCE intent.
-private const val CHANGE_FRAME_RATE_ALWAYS = 1
 
 /**
  * Async hardware decoder rendering directly into a Surface.
@@ -73,10 +63,10 @@ class VideoDecoder(
     private val surface: Surface,
     private val csd0: ByteArray,
     /** Called from the codec callback thread for every emitted output frame.
-     *  `framePtsNs` is the server-stamped PC pts_ns we round-tripped through
-     *  `queueInputBuffer`'s presentationTimeUs, so the caller can match it
-     *  against its own pending-sample map without any FIFO assumption. */
-    private val onDecoded: (framePtsNs: Long, decodedNs: Long) -> Unit = { _, _ -> },
+     *  `presentationTimeUs` is the PC pts_ns / 1000 we passed to
+     *  `queueInputBuffer`, so the caller can match it against its own
+     *  pending samples without any FIFO assumption (see FrameSamples). */
+    private val onDecoded: (presentationTimeUs: Long, decodedNs: Long) -> Unit = { _, _ -> },
     /** A frame was dropped (backlog overflow, or too big for the input
      *  buffer): ask the PC for a keyframe. Called from any thread. */
     private val onNeedKeyframe: () -> Unit = {},
@@ -219,13 +209,11 @@ class VideoDecoder(
                 info: MediaCodec.BufferInfo
             ) {
                 val decodedNs = System.nanoTime()
-                // MediaCodec round-trips the input PTS as info.presentationTimeUs
-                // (microseconds). We fed it pts_ns/1000 so * 1000 recovers
-                // the original PC pts_ns; the caller uses it to look up the
-                // matching recv sample without any FIFO ordering assumption.
-                val framePtsNs = info.presentationTimeUs * 1000L
+                // MediaCodec round-trips the input PTS (pts_ns / 1000) as
+                // info.presentationTimeUs; the caller matches its HUD sample
+                // by it (see FrameSamples).
                 c.releaseOutputBuffer(index, true)
-                onDecoded(framePtsNs, decodedNs)
+                onDecoded(info.presentationTimeUs, decodedNs)
             }
 
             override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
@@ -259,20 +247,22 @@ class VideoDecoder(
         // On API 31+ also pass CHANGE_FRAME_RATE_ALWAYS so the platform
         // commits to the requested rate even when the transition isn't
         // seamless — better than getting silently downclocked because the
-        // panel's seamless modes don't include our target.
+        // panel's seamless modes don't include our target. (Android's
+        // default, CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS, sometimes refuses the
+        // change on MovinkPad's panel modes, which voids FIXED_SOURCE.)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
                 surface.setFrameRate(
                     fps.toFloat(),
-                    FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    CHANGE_FRAME_RATE_ALWAYS,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS,
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "Surface.setFrameRate($fps, ALWAYS) failed; panel VRR may downclock", t)
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
-                surface.setFrameRate(fps.toFloat(), FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             } catch (t: Throwable) {
                 Log.w(TAG, "Surface.setFrameRate($fps) failed; panel VRR may downclock", t)
             }

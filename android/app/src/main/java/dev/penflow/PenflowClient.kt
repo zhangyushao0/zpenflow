@@ -89,30 +89,15 @@ class PenflowClient(
         val ptsNs: Long, val captureUs: Int?, val encodeUs: Int?, val recvNs: Long,
     )
 
-    // Keyed by PC `pts_ns`. Earlier this was a FIFO `ConcurrentLinkedQueue`,
-    // but MediaCodec on the MovinkPad is not strictly 1-input/1-output for
-    // ultra-static content: when the encoder hands it a long stream of
-    // identical keepalive frames the decoder occasionally elides an output
-    // (1 input → 0 callbacks). With FIFO matching, every dropped output left
-    // one extra sample on the queue, head-of-queue grew progressively older,
-    // and `dec_us = decodedNs - recvNs_FIFO_head` ratcheted up monotonically
-    // — exactly the "stays high once it goes high" symptom.
-    //
-    // Match by PC `pts_ns` instead: each MSG_VIDEO_FRAME puts the sample
-    // keyed by its server-stamped PTS, and the codec callback looks up by
-    // the same PTS via `info.presentationTimeUs * 1000` (we feed PC-PTS
-    // into `queueInputBuffer`, MediaCodec round-trips it on the output
-    // sample). Robust against any input/output count mismatch.
-    private val pendingFrameSamples =
-        java.util.concurrent.ConcurrentHashMap<Long, PendingSample>()
+    // Matched by presentation time, not FIFO order: MediaCodec on the
+    // MovinkPad sometimes returns no output for an input (long runs of
+    // identical keepalive frames), and FIFO matching then paired every
+    // later frame with an older sample, so `dec_us` only ever grew.
+    // See FrameSamples for why the key is in microseconds.
+    private val pendingFrameSamples = FrameSamples<PendingSample>()
 
-    /** Drop pending samples older than this; keeps the map bounded if the
-     * decoder genuinely drops outputs forever. 1 second ≈ 60 frames at our
-     * default fps which is plenty of slack for any transient hiccup. */
-    private val pendingSampleMaxAgeNs = 1_000_000_000L
-
-    private fun onDecoderFrameDone(framePtsNs: Long, decodedNs: Long) {
-        val s = pendingFrameSamples.remove(framePtsNs) ?: return
+    private fun onDecoderFrameDone(presentationTimeUs: Long, decodedNs: Long) {
+        val s = pendingFrameSamples.take(presentationTimeUs) ?: return
         // Approximate displayedNs as decodedNs + 1 vsync (8.33 ms @ 120 Hz).
         val displayedNs = decodedNs + 8_333_333L
         hud?.recordFrameSample(
@@ -259,7 +244,7 @@ class PenflowClient(
                     val surface = waitForSurface()
                     VideoDecoder(
                         hello.width, hello.height, hello.fps, hello.codec, surface, csd0!!,
-                        onDecoded = { framePtsNs, decodedNs -> onDecoderFrameDone(framePtsNs, decodedNs) },
+                        onDecoded = { presentationTimeUs, decodedNs -> onDecoderFrameDone(presentationTimeUs, decodedNs) },
                         onNeedKeyframe = { requestKeyframe(out) },
                         onFatal = { reason ->
                             // Ending the session closes the socket; the
@@ -341,15 +326,10 @@ class PenflowClient(
                     // callback can fire as soon as feed() returns, and we
                     // want the matching entry already in the map.
                     if (hud != null) {
-                        pendingFrameSamples[header.ptsNs] =
-                            PendingSample(header.ptsNs, header.captureUs, header.encodeUs, recvNs)
-                        // Evict samples older than `pendingSampleMaxAgeNs`
-                        // so the map stays bounded if MediaCodec ever
-                        // permanently elides outputs (e.g. for some
-                        // long static run). O(n) on the map but n is
-                        // tiny in steady state (≤ 2 frames in flight).
-                        val cutoff = header.ptsNs - pendingSampleMaxAgeNs
-                        pendingFrameSamples.keys.removeAll { it < cutoff }
+                        pendingFrameSamples.put(
+                            header.ptsNs,
+                            PendingSample(header.ptsNs, header.captureUs, header.encodeUs, recvNs),
+                        )
                     }
                     val isKeyframe = (header.flags and Protocol.FRAME_FLAG_KEYFRAME) != 0
                     dec.feed(header.ptsNs, header.coded, isKeyframe)
