@@ -108,9 +108,33 @@ mod probe {
             let _ = unsafe { GetPointerType(id, &mut ty) };
             let mut pen = POINTER_PEN_INFO::default();
             let extra = if ty == PT_PEN && unsafe { GetPointerPenInfo(id, &mut pen) }.is_ok() {
+                // Pen apps (Qt/Krita) compute sub-pixel positions from the
+                // HIMETRIC location and the device's rectangles, not from
+                // the pixel location: log both, and the rectangles.
+                let pi = &pen.pointerInfo;
+                let mut prect = windows::Win32::Foundation::RECT::default();
+                let mut drect = windows::Win32::Foundation::RECT::default();
+                let rects = unsafe {
+                    windows::Win32::UI::Input::Pointer::GetPointerDeviceRects(
+                        pi.sourceDevice,
+                        &mut prect,
+                        &mut drect,
+                    )
+                }
+                .is_ok();
                 format!(
-                    ",\"pressure\":{},\"pen_flags\":{},\"pointer_flags\":{}",
-                    pen.pressure, pen.penFlags, pen.pointerInfo.pointerFlags.0
+                    ",\"pressure\":{},\"pen_flags\":{},\"pointer_flags\":{},\"px\":[{},{}],\"him\":[{},{}],\"him_raw\":[{},{}],\"dev_rect\":{},\"disp_rect\":{}",
+                    pen.pressure,
+                    pen.penFlags,
+                    pi.pointerFlags.0,
+                    pi.ptPixelLocation.x,
+                    pi.ptPixelLocation.y,
+                    pi.ptHimetricLocation.x,
+                    pi.ptHimetricLocation.y,
+                    pi.ptHimetricLocationRaw.x,
+                    pi.ptHimetricLocationRaw.y,
+                    if rects { format!("[{},{},{},{}]", prect.left, prect.top, prect.right, prect.bottom) } else { "null".into() },
+                    if rects { format!("[{},{},{},{}]", drect.left, drect.top, drect.right, drect.bottom) } else { "null".into() },
                 )
             } else {
                 String::new()

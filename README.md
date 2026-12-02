@@ -105,7 +105,7 @@ The two PC-driving-the-Movink-Pad options today, side by side:
 ## Quick install (Windows)
 
 1. Download the latest **Penflow_*.msi** from the [Releases page](https://github.com/zhangyushao0/zpenflow/releases).
-2. Run it. The installer registers Penflow under Programs and installs the Virtual Display Driver in one go (single UAC prompt).
+2. Run it. The installer registers Penflow under Programs and installs the Virtual Display Driver and the VMulti pen driver in one go (single UAC prompt). If Penflow later says *Pen driver not installed*, click **Install**: without it the pen falls back to Windows' synthetic pointer, and drawing apps such as Krita miss strokes.
 3. On your Movink Pad Pro 14:
    - Enable **Developer options** → **USB debugging**.
    - Install the [Penflow Android client](https://github.com/zhangyushao0/zpenflow/releases) APK (also attached to each release).
