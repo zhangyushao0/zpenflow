@@ -29,7 +29,8 @@ use windows::Win32::System::Threading::{
     SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 
-use crate::capture::dxgi::{DxgiCapturer, PointerPosition};
+use crate::capture::dxgi::PointerPosition;
+use crate::capture::Capturer;
 use crate::color::{clear_bgra_texture_to_black, create_bgra_keepalive_texture, ColorConverter};
 use crate::cursor_blit::CursorBlitter;
 use crate::d3d11::D3d11Context;
@@ -143,7 +144,7 @@ impl Pipeline {
     /// (single-threaded ownership model — see Send impls in d3d11/capture/color/encoder).
     pub fn start(
         ctx: D3d11Context,
-        capturer: DxgiCapturer,
+        capturer: Capturer,
         converter: ColorConverter,
         encoder: Box<dyn EncodeSession>,
         cfg: PipelineConfig,
@@ -327,7 +328,7 @@ impl Drop for Pipeline {
 
 struct LoopState {
     ctx: D3d11Context,
-    capturer: DxgiCapturer,
+    capturer: Capturer,
     converter: ColorConverter,
     encoder: Box<dyn EncodeSession>,
     keepalive: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
@@ -390,7 +391,7 @@ impl LoopState {
                     eprintln!("[pipeline] got DDA frame, copying to keepalive");
                     eprintln!(
                         "[pipeline] {}",
-                        describe_texture("dda_frame", &frame.texture)
+                        describe_texture("captured_frame", frame.texture())
                     );
                     eprintln!(
                         "[pipeline] {}",
@@ -422,19 +423,19 @@ impl LoopState {
                 // silent no-op: the stream would freeze on the last frame
                 // while looking connected. The capturer catches mode changes
                 // on reinit; this catches any it can't see.
-                let (fw, fh) = texture_size(&frame.texture);
+                let (fw, fh) = texture_size(frame.texture());
                 if (fw, fh) != (self.cfg.width, self.cfg.height) {
                     return Err(crate::error::EngineError::DisplayChanged(format!(
                         "captured frames are {fw}x{fh}, the stream is {}x{}",
                         self.cfg.width, self.cfg.height
                     )));
                 }
-                let dda_format = texture_format(&frame.texture);
+                let dda_format = texture_format(frame.texture());
                 let needs_tonemap = !is_bgra8(dda_format);
                 if needs_tonemap {
                     if let Some(blitter) = self.tonemap_blitter.as_ref() {
                         log_format_change_once(&mut self.last_dda_format, dda_format);
-                        if let Err(e) = blitter.convert(&self.ctx, &frame.texture, dda_format) {
+                        if let Err(e) = blitter.convert(&self.ctx, frame.texture(), dda_format) {
                             eprintln!(
                                 "[pipeline] tonemap convert ERR (fmt={}): {e:?} — \
                                  falling back to CopyResource (will be black)",
@@ -443,7 +444,7 @@ impl LoopState {
                             unsafe {
                                 self.ctx
                                     .immediate_context
-                                    .CopyResource(&self.keepalive, &frame.texture);
+                                    .CopyResource(&self.keepalive, frame.texture());
                             }
                         }
                     } else {
@@ -454,7 +455,7 @@ impl LoopState {
                         unsafe {
                             self.ctx
                                 .immediate_context
-                                .CopyResource(&self.keepalive, &frame.texture);
+                                .CopyResource(&self.keepalive, frame.texture());
                         }
                     }
                 } else {
@@ -465,7 +466,7 @@ impl LoopState {
                     unsafe {
                         self.ctx
                             .immediate_context
-                            .CopyResource(&self.keepalive, &frame.texture);
+                            .CopyResource(&self.keepalive, frame.texture());
                     }
                 }
                 self.has_real_frame = true;
@@ -649,7 +650,6 @@ fn log_format_change_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::dxgi::DxgiCapturer;
     use crate::color::ColorConverter;
     use crate::d3d11::D3d11Context;
     use crate::encoder::{mf::MfBackend, Codec, EncoderBackend, PixelFormat, SessionConfig};
@@ -674,11 +674,12 @@ mod tests {
         // (`ctx.clone()`). A second device made the pipeline use DDA textures
         // across devices: undefined behaviour that crashed this test with an
         // access violation on HDR desktops.
-        let capturer = DxgiCapturer::new(ctx.clone(), mon).expect("capturer");
+        let capturer = Capturer::new(&ctx, mon).expect("capturer");
         // Sized by the captured frames, like `Engine::start`. (This used to
         // crop to 1920x1080, which only "worked" because copying a frame of
         // another size silently did nothing; the pipeline now rejects it.)
-        let (width, height) = capturer.output_size();
+        let mode = capturer.frame_mode();
+        let (width, height) = (mode.width, mode.height);
         let cfg = PipelineConfig {
             width,
             height,
