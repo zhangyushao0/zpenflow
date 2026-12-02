@@ -289,10 +289,13 @@ impl EngineBuilder {
         // device. Cloning the COM handles keeps ownership simple while
         // preserving one underlying ID3D11Device.
         let capturer = Capturer::new(&ctx, monitor.clone())?;
+        // On a two-GPU laptop the capturer may have moved to the other GPU.
+        let ctx = capturer.d3d11().clone();
         eprintln!(
-            "[engine] capturing {} with {}",
+            "[engine] capturing {} with {} on {}",
             monitor.device_name,
-            capturer.method()
+            capturer.method(),
+            ctx.adapter_name
         );
         // Size everything by the frames DDA really delivers. On a rotated
         // display those are in the mode's unrotated orientation, not the
