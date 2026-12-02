@@ -40,12 +40,29 @@ fn main() -> ExitCode {
     let mut cap = Capturer::new(&ctx, mon.clone()).expect("capturer");
 
     let (mut frames, start) = (0u32, Instant::now());
+    // Frames per second, to see a capture survive e.g. a lock screen.
+    let mut per_second: Vec<u32> = Vec::new();
+    // Per second: 'S' if the user's desktop was on screen throughout, 'h'
+    // if it was hidden (locked, UAC prompt) at some point.
+    let mut shown: Vec<char> = Vec::new();
     let mut corners = None;
     let mut method_at_end = cap.method();
     while start.elapsed() < Duration::from_secs(seconds) {
+        let sec = start.elapsed().as_secs() as usize;
+        if shown.len() <= sec {
+            shown.resize(sec + 1, 'S');
+        }
+        if !cap.user_desktop_shown() {
+            shown[sec] = 'h';
+        }
         match cap.acquire_frame(Duration::from_millis(100)) {
             Ok(Some(frame)) => {
                 frames += 1;
+                let sec = start.elapsed().as_secs() as usize;
+                if per_second.len() <= sec {
+                    per_second.resize(sec + 1, 0);
+                }
+                per_second[sec] += 1;
                 corners = Some(read_corners(&ctx, frame.texture()));
             }
             Ok(None) => {}
@@ -57,6 +74,9 @@ fn main() -> ExitCode {
         method_at_end = cap.method();
     }
     let mode = cap.frame_mode();
+    per_second.resize(seconds as usize, 0);
+    println!("frames per second: {per_second:?}");
+    println!("desktop shown:     {}", shown.iter().collect::<String>());
     println!(
         "{}: {} frames in {seconds}s via {method_at_end}, {}x{} rotation {}",
         mon.device_name, frames, mode.width, mode.height, mode.rotation

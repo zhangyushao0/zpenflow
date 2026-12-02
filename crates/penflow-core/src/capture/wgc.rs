@@ -56,6 +56,7 @@ struct Signal {
 }
 
 pub struct WgcCapturer {
+    ctx: D3d11Context,
     monitor: MonitorInfo,
     size: (u32, u32),
     // Kept alive for the duration of the capture; dropping the session or
@@ -156,6 +157,7 @@ impl WgcCapturer {
             monitor.device_name, size.Width, size.Height
         );
         Ok(Self {
+            ctx: ctx.clone(),
             monitor,
             size: (size.Width as u32, size.Height as u32),
             _item: item,
@@ -174,6 +176,10 @@ impl WgcCapturer {
 
     pub fn monitor(&self) -> &MonitorInfo {
         &self.monitor
+    }
+
+    pub fn d3d11(&self) -> &D3d11Context {
+        &self.ctx
     }
 
     /// Wait up to `timeout` for a new frame; `Ok(None)` if nothing changed.

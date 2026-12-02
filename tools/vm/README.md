@@ -57,3 +57,10 @@ Hardware tests (`cargo test -p penflow-core -- --include-ignored`, and
 - The job runner's console window and Krita's "Recover Files" dialog can
   sit on top of the canvas. The Krita runner handles both; a run that
   can't put Krita in front fails instead of reporting 0 strokes.
+- To test the lock screen: lock with `rundll32.exe user32.dll,LockWorkStation`
+  inside `Invoke-GuestInteractive`. Unlocking needs SYSTEM: a scheduled task
+  running `cmd /c tsdiscon 1 & timeout /t 2 & tscon 1 /dest:console` as
+  SYSTEM (registered over PowerShell Direct, then `Start-ScheduledTask`).
+  `tscon` with `/password:` is rejected. The disconnect/reconnect also stops
+  Windows.Graphics.Capture sessions; Penflow restarts WGC when the desktop
+  comes back.
