@@ -255,6 +255,7 @@ impl Pipeline {
                     has_real_frame: false,
                     start_instant: pts_epoch,
                     last_dda_format: None,
+                    blanked: false,
                 };
                 let result = state.run();
                 // Whatever the reason, nothing will be pushed any more:
@@ -357,6 +358,9 @@ struct LoopState {
     /// one log line per format transition (HDR toggled, monitor swap)
     /// instead of every tick. `None` until the first frame.
     last_dda_format: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>,
+    /// The keepalive was cleared to black because the user's desktop is
+    /// not on screen (PC locked, UAC prompt).
+    blanked: bool,
 }
 
 impl LoopState {
@@ -376,13 +380,23 @@ impl LoopState {
                 self.cfg.acquire_timeout
             );
         }
+        // While the PC is locked or a UAC prompt is up, stream black: what
+        // the capturer still sees (the last frame, or with WGC the desktop
+        // behind the lock screen) must not stay readable on the tablet.
+        let desktop_shown = self.capturer.user_desktop_shown();
         let acquired = match self.capturer.acquire_frame(self.cfg.acquire_timeout) {
-            Ok(v) => v,
+            Ok(v) => v.filter(|_| desktop_shown),
             Err(e) => {
                 eprintln!("[pipeline] acquire_frame ERR: {e:?}");
                 return Err(e);
             }
         };
+        if !desktop_shown && !self.blanked {
+            clear_bgra_texture_to_black(&self.ctx, &self.keepalive)?;
+            self.blanked = true;
+        } else if desktop_shown {
+            self.blanked = false;
+        }
         let now = Instant::now();
 
         match acquired {

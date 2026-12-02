@@ -9,6 +9,11 @@
 //!   start with WGC.
 //!
 //! `PENFLOW_CAPTURE=wgc` or `=dda` forces one backend (for testing).
+//!
+//! While the PC is locked or a UAC prompt is up, the user's desktop is not
+//! on screen; [`Capturer::user_desktop_shown`] reports that so the
+//! pipeline streams black instead of what was (or, for WGC, still is)
+//! behind the lock screen.
 
 #[cfg(windows)]
 pub mod cursor_shape;
@@ -57,9 +62,57 @@ mod windows_capture {
         }
     }
 
-    pub enum Capturer {
+    enum Backend {
         Dxgi(DxgiCapturer),
         Wgc(WgcCapturer),
+    }
+
+    pub struct Capturer {
+        backend: Backend,
+        /// Last answer of [`user_desktop_shown`] and when it was asked.
+        desktop: Option<(bool, Instant)>,
+        /// The desktop came back after being hidden: restart WGC. A WGC
+        /// session stops delivering frames for good when the Windows
+        /// session is disconnected and reconnected (seen in the test VM,
+        /// e.g. switching to Remote Desktop and back).
+        restart_wgc: bool,
+    }
+
+    /// How often [`Capturer::user_desktop_shown`] asks Windows.
+    const DESKTOP_CHECK: Duration = Duration::from_millis(250);
+
+    /// Is the user's own desktop the one on screen? False while the PC is
+    /// locked, at Ctrl+Alt+Del, or while a UAC prompt is up: the input
+    /// desktop is then Winlogon's, which a normal process can't open.
+    pub fn user_desktop_shown() -> bool {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
+            DESKTOP_READOBJECTS, UOI_NAME,
+        };
+        let Ok(desk) =
+            (unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) })
+        else {
+            return false;
+        };
+        let mut name = [0u16; 64];
+        let mut needed = 0u32;
+        let got = unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desk.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                (name.len() * 2) as u32,
+                Some(&mut needed),
+            )
+        };
+        let _ = unsafe { CloseDesktop(desk) };
+        if got.is_err() {
+            // Can't tell: assume it's shown rather than blank the stream.
+            return true;
+        }
+        let name = String::from_utf16_lossy(&name);
+        name.trim_end_matches('\0').eq_ignore_ascii_case("Default")
     }
 
     impl Capturer {
@@ -72,29 +125,67 @@ mod windows_capture {
             };
             if want_wgc {
                 match WgcCapturer::new(ctx, monitor.clone()) {
-                    Ok(w) => return Ok(Self::Wgc(w)),
+                    Ok(w) => return Ok(Self::with(Backend::Wgc(w))),
                     Err(e) => {
                         eprintln!("[capture] Windows.Graphics.Capture failed ({e}); using desktop duplication");
                         WGC_FAILED.store(true, Ordering::Release);
                     }
                 }
             }
-            Ok(Self::Dxgi(DxgiCapturer::new(ctx.clone(), monitor)?))
+            Ok(Self::with(Backend::Dxgi(DxgiCapturer::new(
+                ctx.clone(),
+                monitor,
+            )?)))
+        }
+
+        fn with(backend: Backend) -> Self {
+            Self {
+                backend,
+                desktop: None,
+                restart_wgc: false,
+            }
+        }
+
+        /// [`user_desktop_shown`], asked at most every 250 ms. Logs changes.
+        pub fn user_desktop_shown(&mut self) -> bool {
+            if let Some((shown, at)) = self.desktop {
+                if at.elapsed() < DESKTOP_CHECK {
+                    return shown;
+                }
+            }
+            let shown = user_desktop_shown();
+            match self.desktop {
+                Some((before, _)) if before == shown => {}
+                None if shown => {}
+                _ => eprintln!(
+                    "[capture] {}",
+                    if shown {
+                        "the desktop is back on screen"
+                    } else {
+                        "the PC is locked or a secure desktop (UAC prompt) is up; streaming black"
+                    }
+                ),
+            }
+            if shown && matches!(self.desktop, Some((false, _))) {
+                self.restart_wgc = matches!(self.backend, Backend::Wgc(_));
+            }
+            self.desktop = Some((shown, Instant::now()));
+            shown
         }
 
         /// Which backend is capturing, for logs.
         pub fn method(&self) -> &'static str {
-            match self {
-                Self::Dxgi(_) => "desktop duplication",
-                Self::Wgc(_) => "Windows.Graphics.Capture",
+            match self.backend {
+                Backend::Dxgi(_) => "desktop duplication",
+                Backend::Wgc(_) => "Windows.Graphics.Capture",
             }
         }
 
         /// Size and rotation of the frames. WGC frames are upright.
         pub fn frame_mode(&self) -> DuplicationMode {
-            match self {
-                Self::Dxgi(d) => d.mode(),
-                Self::Wgc(w) => {
+            match &self.backend {
+                Backend::Dxgi(d) => d.mode(),
+                Backend::Wgc(w) => {
                     let (width, height) = w.output_size();
                     DuplicationMode {
                         width,
@@ -106,9 +197,9 @@ mod windows_capture {
         }
 
         pub fn monitor(&self) -> &MonitorInfo {
-            match self {
-                Self::Dxgi(d) => d.monitor(),
-                Self::Wgc(w) => w.monitor(),
+            match &self.backend {
+                Backend::Dxgi(d) => d.monitor(),
+                Backend::Wgc(w) => w.monitor(),
             }
         }
 
@@ -119,22 +210,45 @@ mod windows_capture {
         /// display), the stream can't continue with them: this fails with
         /// `DisplayChanged` and the next session starts with WGC.
         pub fn acquire_frame(&mut self, timeout: Duration) -> EngineResult<Option<Frame<'_>>> {
-            let switch = matches!(self, Self::Dxgi(d) if d.keeps_losing_access())
+            let switch = matches!(&self.backend, Backend::Dxgi(d) if d.keeps_losing_access())
                 && forced() != Some(Forced::Dda)
                 && !WGC_FAILED.load(Ordering::Acquire);
             if switch {
                 if let Some(w) = self.switch_to_wgc()? {
-                    *self = Self::Wgc(w);
+                    self.backend = Backend::Wgc(w);
                 }
             }
-            match self {
-                Self::Dxgi(d) => Ok(d.acquire_frame(timeout)?.map(Frame::Dxgi)),
-                Self::Wgc(w) => Ok(w.acquire_frame(timeout)?.map(Frame::Wgc)),
+            if std::mem::take(&mut self.restart_wgc) {
+                if let Backend::Wgc(w) = &self.backend {
+                    match WgcCapturer::new(w.d3d11(), w.monitor().clone()) {
+                        Ok(fresh) if fresh.output_size() == w.output_size() => {
+                            eprintln!("[capture] restarted Windows.Graphics.Capture");
+                            self.backend = Backend::Wgc(fresh);
+                        }
+                        Ok(fresh) => {
+                            return Err(EngineError::DisplayChanged(format!(
+                                "{}: resolution {}x{} -> {}x{}",
+                                w.monitor().device_name,
+                                w.output_size().0,
+                                w.output_size().1,
+                                fresh.output_size().0,
+                                fresh.output_size().1
+                            )))
+                        }
+                        Err(e) => {
+                            eprintln!("[capture] restarting Windows.Graphics.Capture failed: {e}")
+                        }
+                    }
+                }
+            }
+            match &mut self.backend {
+                Backend::Dxgi(d) => Ok(d.acquire_frame(timeout)?.map(Frame::Dxgi)),
+                Backend::Wgc(w) => Ok(w.acquire_frame(timeout)?.map(Frame::Wgc)),
             }
         }
 
         fn switch_to_wgc(&self) -> EngineResult<Option<WgcCapturer>> {
-            let Self::Dxgi(d) = self else {
+            let Backend::Dxgi(d) = &self.backend else {
                 return Ok(None);
             };
             eprintln!(

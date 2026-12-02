@@ -12,7 +12,9 @@
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_INVALIDARG, S_OK, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    DXGI_STATUS_OCCLUDED, E_ACCESSDENIED, E_INVALIDARG, S_OK, WAIT_TIMEOUT,
+};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::{
     Common::{
@@ -20,8 +22,9 @@ use windows::Win32::Graphics::Dxgi::{
         DXGI_FORMAT_R8G8B8A8_UNORM,
     },
     IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
 
@@ -59,6 +62,33 @@ pub struct DxgiCapturer {
     /// `ES_DISPLAY_REQUIRED` and need to clear it on drop.
     display_required: bool,
     losses: LossTracker,
+    /// Set while duplication can't be reopened for a reason that passes
+    /// (see [`is_temporary_reopen_failure`]): when to try again, and since
+    /// when it has been failing.
+    reopen: Option<(Instant, Instant)>,
+}
+
+/// How often to try reopening duplication while the secure desktop (lock
+/// screen, UAC prompt, Ctrl+Alt+Del) is up.
+const REOPEN_RETRY: Duration = Duration::from_millis(250);
+
+/// Errors from reopening duplication that go away by themselves. While the
+/// secure desktop is shown (UAC prompt, lock screen, Ctrl+Alt+Del) a user
+/// process can't duplicate the output: `DuplicateOutput` fails with
+/// E_ACCESSDENIED until it is dismissed. A disconnected remote session and
+/// "too many duplications / fullscreen exclusive app" pass too.
+pub fn is_temporary_reopen_failure(e: &EngineError) -> bool {
+    match e {
+        EngineError::Win32(w) | EngineError::Api { source: w, .. } => [
+            E_ACCESSDENIED,
+            DXGI_ERROR_ACCESS_DENIED,
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        ]
+        .contains(&w.code()),
+        _ => false,
+    }
 }
 
 /// Recognises a duplication that loses access over and over without ever
@@ -235,6 +265,7 @@ impl DxgiCapturer {
             frame_held: false,
             display_required: false,
             losses: LossTracker::default(),
+            reopen: None,
         })
     }
 
@@ -292,6 +323,31 @@ impl DxgiCapturer {
             self.frame_held = false;
         }
 
+        if let Some((next, since)) = self.reopen {
+            let now = Instant::now();
+            if now < next {
+                // Nothing to capture meanwhile; the pipeline repeats the
+                // last frame. Wait like a timeout would.
+                std::thread::sleep((next - now).min(timeout));
+                return Ok(None);
+            }
+            match self.reinit() {
+                Ok(()) => {
+                    eprintln!(
+                        "[dxgi] duplication of {} reopened after {:?}",
+                        self.monitor.device_name,
+                        since.elapsed()
+                    );
+                    self.reopen = None;
+                }
+                Err(e) if is_temporary_reopen_failure(&e) => {
+                    self.reopen = Some((Instant::now() + REOPEN_RETRY, since));
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         let timeout_ms = clamp_timeout_ms(timeout);
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -327,11 +383,25 @@ impl DxgiCapturer {
                     || e.code() == DXGI_STATUS_OCCLUDED =>
             {
                 // Transparent reinit: another fullscreen app stole the
-                // duplication, or the desktop session was switched. Try once;
-                // if reinit fails we surface it.
+                // duplication, or the desktop session was switched. If the
+                // secure desktop is up (UAC prompt, lock screen), reopening
+                // fails until it goes away: keep the session and retry
+                // instead of ending it. Other failures end the session.
                 self.losses.lost(Instant::now());
-                self.reinit()?;
-                Ok(None)
+                match self.reinit() {
+                    Ok(()) => Ok(None),
+                    Err(e) if is_temporary_reopen_failure(&e) => {
+                        eprintln!(
+                            "[dxgi] can't reopen duplication of {} ({e}); secure desktop or lock \
+                             screen? Repeating the last frame and retrying every {:?}",
+                            self.monitor.device_name, REOPEN_RETRY
+                        );
+                        let now = Instant::now();
+                        self.reopen = Some((now + REOPEN_RETRY, now));
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(EngineError::Win32(e)),
         }
@@ -486,6 +556,33 @@ fn _ok_alias() -> windows::core::HRESULT {
 mod tests {
     use super::*;
     use crate::d3d11::create_dxgi_factory;
+
+    #[test]
+    fn secure_desktop_failures_are_temporary() {
+        use crate::error::ApiContext;
+        let api = |code: windows::core::HRESULT| -> EngineError {
+            let r: Result<(), windows::core::Error> = Err(windows::core::Error::from_hresult(code));
+            r.api("IDXGIOutput1::DuplicateOutput (desktop duplication)")
+                .unwrap_err()
+        };
+        // What DuplicateOutput returns while a UAC prompt or the lock
+        // screen is up, however the error was wrapped.
+        assert!(is_temporary_reopen_failure(&api(E_ACCESSDENIED)));
+        assert!(is_temporary_reopen_failure(&EngineError::Win32(
+            windows::core::Error::from_hresult(E_ACCESSDENIED)
+        )));
+        assert!(is_temporary_reopen_failure(&api(
+            DXGI_ERROR_SESSION_DISCONNECTED
+        )));
+        assert!(is_temporary_reopen_failure(&api(
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        )));
+        // A display that went away or changed mode ends the session.
+        assert!(!is_temporary_reopen_failure(&EngineError::DisplayChanged(
+            "\\\\.\\DISPLAY2 was disconnected".into()
+        )));
+        assert!(!is_temporary_reopen_failure(&api(E_INVALIDARG)));
+    }
 
     #[test]
     fn a_loss_storm_is_recognised() {
