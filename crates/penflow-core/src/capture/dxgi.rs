@@ -58,6 +58,48 @@ pub struct DxgiCapturer {
     /// True iff we successfully called `SetThreadExecutionState` with
     /// `ES_DISPLAY_REQUIRED` and need to clear it on drop.
     display_required: bool,
+    losses: LossTracker,
+}
+
+/// Recognises a duplication that loses access over and over without ever
+/// delivering a frame. A mode change or a fullscreen app costs one or two
+/// `ACCESS_LOST`s; in a Hyper-V VM with a GPU partition every reopened
+/// duplication is lost again within milliseconds, about 1000 times a
+/// second, and no frame ever arrives.
+#[derive(Debug, Default)]
+pub struct LossTracker {
+    /// Losses since the last delivered frame, and when the first of them was.
+    count: u32,
+    since: Option<Instant>,
+}
+
+impl LossTracker {
+    /// This many losses without a frame in between...
+    pub const LIMIT: u32 = 50;
+    /// ...within this long means duplication doesn't work here.
+    pub const WINDOW: Duration = Duration::from_secs(2);
+
+    pub fn lost(&mut self, now: Instant) {
+        match self.since {
+            Some(t) if now.duration_since(t) <= Self::WINDOW => self.count += 1,
+            _ => {
+                self.since = Some(now);
+                self.count = 1;
+            }
+        }
+    }
+
+    pub fn frame(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn keeps_losing(&self) -> bool {
+        self.count >= Self::LIMIT
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
 }
 
 /// One acquired DDA frame. Drops automatically release the duplication so the
@@ -192,7 +234,19 @@ impl DxgiCapturer {
             duplication,
             frame_held: false,
             display_required: false,
+            losses: LossTracker::default(),
         })
+    }
+
+    /// Has duplication kept losing access without delivering a frame
+    /// (see [`LossTracker`])? Then it won't work on this system and the
+    /// caller should capture another way.
+    pub fn keeps_losing_access(&self) -> bool {
+        self.losses.keeps_losing()
+    }
+
+    pub fn losses_without_frame(&self) -> u32 {
+        self.losses.count()
     }
 
     /// Size of the captured frames (the display mode's unrotated size).
@@ -250,6 +304,7 @@ impl DxgiCapturer {
         match r {
             Ok(()) => {
                 self.frame_held = true;
+                self.losses.frame();
                 let resource = resource.ok_or_else(|| {
                     EngineError::Win32(windows::core::Error::from_hresult(E_INVALIDARG))
                 })?;
@@ -274,6 +329,7 @@ impl DxgiCapturer {
                 // Transparent reinit: another fullscreen app stole the
                 // duplication, or the desktop session was switched. Try once;
                 // if reinit fails we surface it.
+                self.losses.lost(Instant::now());
                 self.reinit()?;
                 Ok(None)
             }
@@ -430,6 +486,39 @@ fn _ok_alias() -> windows::core::HRESULT {
 mod tests {
     use super::*;
     use crate::d3d11::create_dxgi_factory;
+
+    #[test]
+    fn a_loss_storm_is_recognised() {
+        let mut t = LossTracker::default();
+        let start = Instant::now();
+        // The GPU-partition VM: a loss every millisecond, never a frame.
+        for i in 0..LossTracker::LIMIT {
+            assert!(!t.keeps_losing(), "after {i} losses");
+            t.lost(start + Duration::from_millis(i as u64));
+        }
+        assert!(t.keeps_losing());
+    }
+
+    #[test]
+    fn occasional_losses_are_not_a_storm() {
+        let mut t = LossTracker::default();
+        let start = Instant::now();
+        // Many losses, but a frame in between each few (fullscreen apps
+        // coming and going): never a storm.
+        for i in 0..(LossTracker::LIMIT * 4) {
+            t.lost(start + Duration::from_millis(i as u64));
+            if i % 3 == 2 {
+                t.frame();
+            }
+            assert!(!t.keeps_losing());
+        }
+        // Losses spread out so the window keeps restarting: no storm.
+        let mut t = LossTracker::default();
+        for i in 0..(LossTracker::LIMIT * 2) {
+            t.lost(start + LossTracker::WINDOW * i + Duration::from_millis(1));
+        }
+        assert!(!t.keeps_losing());
+    }
 
     #[test]
     fn a_new_size_or_rotation_ends_the_stream() {

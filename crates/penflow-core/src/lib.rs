@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use crate::capture::dxgi::DxgiCapturer;
+use crate::capture::Capturer;
 #[cfg(windows)]
 use crate::color::ColorConverter;
 #[cfg(windows)]
@@ -288,13 +288,17 @@ impl EngineBuilder {
         // CopyResource into the keepalive texture is only valid on that same
         // device. Cloning the COM handles keeps ownership simple while
         // preserving one underlying ID3D11Device.
-        let capturer_ctx = ctx.clone();
-        let capturer = DxgiCapturer::new(capturer_ctx, monitor.clone())?;
+        let capturer = Capturer::new(&ctx, monitor.clone())?;
+        eprintln!(
+            "[engine] capturing {} with {}",
+            monitor.device_name,
+            capturer.method()
+        );
         // Size everything by the frames DDA really delivers. On a rotated
         // display those are in the mode's unrotated orientation, not the
         // desktop rectangle's; sizing by the desktop rectangle made every
         // CopyResource a silent no-op, i.e. a black stream.
-        let frame_mode = capturer.mode();
+        let frame_mode = capturer.frame_mode();
         let (width, height) = (frame_mode.width, frame_mode.height);
         let converter = ColorConverter::new(&ctx, width, height, self.fps)?;
 

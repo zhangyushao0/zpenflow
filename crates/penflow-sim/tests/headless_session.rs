@@ -252,3 +252,59 @@ async fn synthesized_leave_before_down_never_reaches_windows() {
     );
     assert_eq!(arrivals, 1, "the pen arrives once: {frames:x?}");
 }
+
+/// A full session with video: the fake tablet gets the stream config and a
+/// steady flow of video frames. Captures the first attached display (in
+/// the test VM that needs the Windows.Graphics.Capture fallback, which the
+/// log shows as `[capture] ... switching to Windows.Graphics.Capture`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a desktop with a GPU encoder; run in the test VM or on a dev machine"]
+async fn video_session_streams_frames() {
+    use penflow_protocol::{MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME};
+    use penflow_sim::headless::VideoOptions;
+    let factory = penflow_core::d3d11::create_dxgi_factory().expect("factory");
+    let monitor = penflow_core::monitors::enumerate(&factory)
+        .expect("monitors")
+        .into_iter()
+        .find(|m| m.attached_to_desktop && !m.adapter_is_software)
+        .expect("attached display");
+    let rec = RecordingSink::new();
+    let r2 = rec.clone();
+    let h = headless::start(HeadlessOptions {
+        monitor,
+        profile: profile_middle(),
+        injector: InjectorChoice::Sink {
+            backend: PenBackendKind::SyntheticPointer,
+            make: Arc::new(move || Box::new(r2.clone()) as Box<dyn InputSink>),
+        },
+        input_trace: None,
+        disable_touch: false,
+        bind: "127.0.0.1:0".into(),
+        video: Some(VideoOptions {
+            codec: penflow_core::encoder::Codec::Hevc,
+            fps: 60,
+            bitrate_bps: 10_000_000,
+        }),
+    })
+    .await
+    .expect("start video session");
+    let tab = FakeTablet::connect(h.addr, movink_hello()).await.unwrap();
+    assert!(
+        tab.wait_for(MSG_VIDEO_CONFIG, Duration::from_secs(10))
+            .await
+    );
+    assert!(tab.wait_for(MSG_VIDEO_FRAME, Duration::from_secs(5)).await);
+    let count = |t: &FakeTablet| {
+        t.received()
+            .iter()
+            .filter(|id| **id == MSG_VIDEO_FRAME)
+            .count()
+    };
+    let before = count(&tab);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let frames = count(&tab) - before;
+    println!("{frames} video frames in 2 s");
+    assert!(frames >= 30, "only {frames} video frames in 2 s");
+    tab.drop_connection().await;
+    finish(h).await;
+}
