@@ -123,10 +123,64 @@ mod windows_capture {
     /// works (the GPU-partition VM) and swapped for WGC for good.
     const SECURE_DESKTOP_SETTLE: Duration = Duration::from_secs(5);
 
+    /// While the desktop is hidden, [`Capturer::acquire_frame`] waits this
+    /// long at most instead of capturing.
+    const HIDDEN_POLL: Duration = Duration::from_millis(50);
+
     /// Is the user's own desktop the one on screen? False while the PC is
-    /// locked, at Ctrl+Alt+Del, or while a UAC prompt is up: the input
-    /// desktop is then Winlogon's, which a normal process can't open.
+    /// locked, at Ctrl+Alt+Del, or while a UAC prompt is up.
+    ///
+    /// The input desktop alone isn't enough: on a Windows 11 laptop (Intel
+    /// Iris Xe) the input desktop reads as "Default" again a fraction of a
+    /// second after locking, while the lock screen is still up. The
+    /// session's lock state covers that; the input desktop covers UAC
+    /// prompts and Ctrl+Alt+Del, which don't lock the session.
     pub fn user_desktop_shown() -> bool {
+        session_locked() != Some(true) && input_desktop_is_default()
+    }
+
+    /// Is this Windows session locked? `None` if Windows won't say.
+    fn session_locked() -> Option<bool> {
+        use windows::core::PWSTR;
+        use windows::Win32::System::RemoteDesktop::{
+            WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+            WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+            WTS_SESSIONSTATE_UNLOCK,
+        };
+        let mut buf = PWSTR::null();
+        let mut len = 0u32;
+        unsafe {
+            WTSQuerySessionInformationW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut buf,
+                &mut len,
+            )
+        }
+        .ok()?;
+        if buf.is_null() {
+            return None;
+        }
+        let flags = (len as usize >= std::mem::size_of::<WTSINFOEXW>())
+            .then(|| {
+                // SAFETY: Windows returned a WTSINFOEXW of `len` bytes.
+                let info = unsafe { &*(buf.0 as *const WTSINFOEXW) };
+                (info.Level == 1).then_some(unsafe { info.Data.WTSInfoExLevel1.SessionFlags })
+            })
+            .flatten();
+        unsafe { WTSFreeMemory(buf.0.cast()) };
+        match flags? as u32 {
+            WTS_SESSIONSTATE_LOCK => Some(true),
+            WTS_SESSIONSTATE_UNLOCK => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Is the input desktop the user's "Default" one? It is Winlogon's
+    /// while a UAC prompt or Ctrl+Alt+Del is up, which a normal process
+    /// can't open.
+    fn input_desktop_is_default() -> bool {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::StationsAndDesktops::{
             CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,
@@ -336,6 +390,13 @@ mod windows_capture {
         /// display), the stream can't continue with them: this fails with
         /// `DisplayChanged` and the next session starts with WGC.
         pub fn acquire_frame(&mut self, timeout: Duration) -> EngineResult<Option<Frame<'_>>> {
+            if matches!(self.desktop, Some((false, _))) {
+                // Locked or a UAC prompt: the pipeline streams black, and
+                // duplication only loses access over and over. Leave the
+                // backend alone until the desktop is back.
+                std::thread::sleep(timeout.clamp(Duration::from_millis(5), HIDDEN_POLL));
+                return Ok(None);
+            }
             let switch = matches!(&self.backend, Backend::Dxgi(d) if d.keeps_losing_access())
                 && self.losses_mean_broken()
                 && forced() != Some(Forced::Dda)

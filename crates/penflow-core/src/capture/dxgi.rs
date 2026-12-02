@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Dxgi::{
         DXGI_FORMAT_R8G8B8A8_UNORM,
     },
     IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
 
@@ -416,6 +416,7 @@ impl DxgiCapturer {
             Err(e)
                 if e.code() == DXGI_ERROR_ACCESS_LOST
                     || e.code() == DXGI_ERROR_ACCESS_DENIED
+                    || e.code() == DXGI_ERROR_INVALID_CALL
                     || e.code() == DXGI_STATUS_OCCLUDED =>
             {
                 // Transparent reinit: another fullscreen app stole the
@@ -423,6 +424,16 @@ impl DxgiCapturer {
                 // secure desktop is up (UAC prompt, lock screen), reopening
                 // fails until it goes away: keep the session and retry
                 // instead of ending it. Other failures end the session.
+                //
+                // Intel's driver (Iris Xe, Windows 11) reports the switch to
+                // the lock screen as DXGI_ERROR_INVALID_CALL rather than
+                // ACCESS_LOST; the duplication is just as dead.
+                if e.code() == DXGI_ERROR_INVALID_CALL {
+                    eprintln!(
+                        "[dxgi] AcquireNextFrame on {}: invalid call (0x887A0001); reopening",
+                        self.monitor.device_name
+                    );
+                }
                 self.losses.lost(Instant::now());
                 if self.losses.count() > LOSS_BACKOFF_AFTER {
                     // Lost again and again: don't reopen in a tight loop.
@@ -443,7 +454,9 @@ impl DxgiCapturer {
                     Err(e) => Err(e),
                 }
             }
-            Err(e) => Err(EngineError::Win32(e)),
+            Err(e) => Err(Err::<(), _>(e)
+                .api("IDXGIOutputDuplication::AcquireNextFrame")
+                .unwrap_err()),
         }
     }
 
