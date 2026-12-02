@@ -68,6 +68,12 @@ pub enum ServiceState {
 /// Public interface to the background service. Owned by Tauri's managed
 /// state.
 pub struct Service {
+    /// Held for the whole of `start` and `stop`, so a start can't overlap a
+    /// stop that is still tearing the previous loop down. Never taken by
+    /// the loop itself.
+    lifecycle: Mutex<()>,
+    /// Task handles and the latest state. Only ever held briefly: the loop
+    /// takes it to publish a state, the GUI to read one.
     inner: Mutex<Inner>,
     /// Broadcasts every state transition. Frontend subscribes; commands
     /// call `current()` for the latest snapshot.
@@ -89,6 +95,7 @@ impl Service {
     pub fn new(settings: SharedSettings) -> Self {
         let (tx, _) = broadcast::channel(16);
         Self {
+            lifecycle: Mutex::new(()),
             inner: Mutex::new(Inner {
                 task: None,
                 cancel: None,
@@ -111,6 +118,7 @@ impl Service {
 
     /// Start the accept-loop if not already running.
     pub async fn start(self: &Arc<Self>) {
+        let _lifecycle = self.lifecycle.lock().await;
         let mut inner = self.inner.lock().await;
         if inner.task.is_some() {
             return;
@@ -125,12 +133,21 @@ impl Service {
     }
 
     /// Stop the accept-loop. Cancels any in-flight session as well.
+    ///
+    /// The state lock is not held while waiting for the loop: the loop
+    /// takes it to publish every state change, so waiting under it made
+    /// the loop block in `emit` and every stop wait the full timeout, with
+    /// the GUI's status queries stuck behind it.
     pub async fn stop(&self) {
-        let mut inner = self.inner.lock().await;
-        if let Some(c) = inner.cancel.take() {
+        let _lifecycle = self.lifecycle.lock().await;
+        let (cancel, task) = {
+            let mut inner = self.inner.lock().await;
+            (inner.cancel.take(), inner.task.take())
+        };
+        if let Some(c) = cancel {
             let _ = c.send(());
         }
-        if let Some(t) = inner.task.take() {
+        if let Some(t) = task {
             // Give the loop time to finish naturally — `VddController`'s
             // Drop spawns the helper-shutdown sequence (5 s wait for the
             // helper to acknowledge stop + actually run devcon disable),
@@ -138,10 +155,14 @@ impl Service {
             // some slack so the persistent `devcon disable` writes
             // before the process exits (issue #22 — short timeout would
             // race the cleanup and leak VDD enabled).
-            let _ = tokio::time::timeout(Duration::from_secs(10), t).await;
+            if tokio::time::timeout(Duration::from_secs(10), t)
+                .await
+                .is_err()
+            {
+                eprintln!("[service] accept loop did not stop within 10 s");
+            }
         }
-        inner.last_state = ServiceState::Stopped;
-        let _ = self.events.send(ServiceState::Stopped);
+        self.emit(ServiceState::Stopped).await;
     }
 
     async fn emit(&self, s: ServiceState) {
@@ -680,6 +701,42 @@ mod tests {
             looks_virtual: virt,
             ..stub_monitor()
         }
+    }
+
+    /// A loop that keeps publishing states (as the real one does while it
+    /// shuts a session down) must not hold up `stop`, and status queries
+    /// must answer meanwhile. Before the fix, stop waited out its whole
+    /// 10 s timeout here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_does_not_wait_out_a_loop_that_publishes_states() {
+        let svc = Arc::new(Service::new(Arc::new(std::sync::RwLock::new(
+            settings::Settings::default(),
+        ))));
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+        let me = Arc::clone(&svc);
+        let task = tokio::spawn(async move {
+            loop {
+                me.emit(ServiceState::Listening).await;
+                if cancel_rx.try_recv().is_ok() {
+                    me.emit(ServiceState::Disconnected).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        {
+            let mut inner = svc.inner.lock().await;
+            inner.task = Some(task);
+            inner.cancel = Some(cancel_tx);
+        }
+        let started = std::time::Instant::now();
+        svc.stop().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(svc.current_state().await, ServiceState::Stopped));
     }
 
     #[test]

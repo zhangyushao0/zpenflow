@@ -525,6 +525,10 @@ function kindLabel(k) {
 export default function App() {
     const styles = useStyles();
     const [status, setStatus] = useState({ state: "stopped" });
+    // The most recent error, kept after the service moves on to retrying
+    // ("Preparing", "Waiting for tablet") so it can still be read. Cleared
+    // once a session connects or the service is paused.
+    const [lastError, setLastError] = useState("");
     const [settings, setSettings] = useState(null);
     const [slots, setSlots] = useState([
         { kind: "key_hold", mods: ["Ctrl"], key: "", mouse: "left" },
@@ -566,6 +570,11 @@ export default function App() {
         const unlistenP = listen("service-state", (ev) => setStatus(ev.payload));
         return () => { unlistenP.then((fn) => fn()).catch(() => {}); };
     }, []);
+
+    useEffect(() => {
+        if (status.state === "error") setLastError(status.message);
+        else if (status.state === "connected" || status.state === "stopped") setLastError("");
+    }, [status]);
 
     const onInstallVdd = useCallback(async () => {
         setVddInstalling(true);
@@ -707,9 +716,9 @@ export default function App() {
             statusActionDisabled = true;
             break;
         case "error":
-            statusActionLabel = "Error";
+            // The service retries by itself; Pause stops it.
+            statusActionLabel = "Pause";
             statusActionClass = styles.connectBtnError;
-            statusActionDisabled = true;
             break;
         case "stopped":
             statusActionLabel = "Resume";
@@ -740,7 +749,9 @@ export default function App() {
         <div className={styles.root}>
             <header className={styles.header}>
                 <Title3 className={styles.title}>Penflow</Title3>
-                <span className={styles.statusDetail}>{statusDescription(status)}</span>
+                <span className={styles.statusDetail} title={statusDescription(status)}>
+                    {statusDescription(status)}
+                </span>
                 {reconnectVisible && (
                     <Tooltip
                         content="Reconnect — save settings and restart the session"
@@ -765,6 +776,15 @@ export default function App() {
                     {statusActionLabel}
                 </Button>
             </header>
+
+            {lastError && (
+                <MessageBar intent="error">
+                    <MessageBarBody>
+                        <MessageBarTitle>{status.state === "error" ? "Error" : "Last error"}</MessageBarTitle>
+                        <span style={{ whiteSpace: "normal", wordBreak: "break-word" }}>{lastError}</span>
+                    </MessageBarBody>
+                </MessageBar>
+            )}
 
             {!vddInstalled && (
                 <MessageBar intent={vddInstallError ? "error" : "warning"}>
