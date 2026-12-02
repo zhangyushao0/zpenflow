@@ -49,7 +49,9 @@ pub struct DxgiCapturer {
     /// The D3D11 context whose device backs this duplication. The output
     /// MUST belong to the same adapter as `ctx.adapter` — checked in `new`.
     ctx: D3d11Context,
-    duplication: IDXGIOutputDuplication,
+    /// `None` between releasing a lost duplication and opening its
+    /// replacement (see [`DxgiCapturer::reinit`]).
+    duplication: Option<IDXGIOutputDuplication>,
     /// Size and rotation of the frames this duplication delivers, from
     /// `DXGI_OUTDUPL_DESC`. On a rotated output the frames come in the
     /// display mode's unrotated orientation, so this differs from the
@@ -225,13 +227,11 @@ impl<'a> AcquiredFrame<'a> {
         let mut buf = vec![0u8; needed as usize];
         let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
         let mut required: u32 = 0;
+        let Some(dup) = self.capturer.duplication.as_ref() else {
+            return Ok(None);
+        };
         unsafe {
-            self.capturer.duplication.GetFramePointerShape(
-                needed,
-                buf.as_mut_ptr() as *mut _,
-                &mut required,
-                &mut info,
-            )?;
+            dup.GetFramePointerShape(needed, buf.as_mut_ptr() as *mut _, &mut required, &mut info)?;
         }
         // The buffer may not be entirely filled — `required` is the actual
         // payload length when smaller than `needed`. Truncate so decode
@@ -255,7 +255,9 @@ impl<'a> AcquiredFrame<'a> {
 impl Drop for AcquiredFrame<'_> {
     fn drop(&mut self) {
         if self.capturer.frame_held {
-            let _ = unsafe { self.capturer.duplication.ReleaseFrame() };
+            if let Some(dup) = &self.capturer.duplication {
+                let _ = unsafe { dup.ReleaseFrame() };
+            }
             self.capturer.frame_held = false;
         }
     }
@@ -292,7 +294,7 @@ impl DxgiCapturer {
             mode,
             monitor,
             ctx,
-            duplication,
+            duplication: Some(duplication),
             frame_held: false,
             display_required: false,
             losses: LossTracker::default(),
@@ -355,7 +357,9 @@ impl DxgiCapturer {
         if self.frame_held {
             // Defensive: previous AcquiredFrame must have been dropped. If we
             // ever see this, fix the caller — DDA refuses re-acquire otherwise.
-            let _ = unsafe { self.duplication.ReleaseFrame() };
+            if let Some(dup) = &self.duplication {
+                let _ = unsafe { dup.ReleaseFrame() };
+            }
             self.frame_held = false;
         }
 
@@ -384,14 +388,17 @@ impl DxgiCapturer {
             }
         }
 
+        let Some(dup) = &self.duplication else {
+            // Released, and its replacement couldn't be opened yet.
+            let now = Instant::now();
+            self.reopen = Some((now + REOPEN_RETRY, now));
+            return Ok(None);
+        };
         let timeout_ms = clamp_timeout_ms(timeout);
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
 
-        let r = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-        };
+        let r = unsafe { dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
 
         match r {
             Ok(()) => {
@@ -472,14 +479,22 @@ impl DxgiCapturer {
     /// picture.
     pub fn reinit(&mut self) -> EngineResult<()> {
         if self.frame_held {
-            let _ = unsafe { self.duplication.ReleaseFrame() };
+            if let Some(dup) = &self.duplication {
+                let _ = unsafe { dup.ReleaseFrame() };
+            }
             self.frame_held = false;
         }
+        // Release the lost duplication before opening a new one. Opened
+        // while the old one was still alive, the new one kept losing access
+        // after a lock screen or UAC prompt and never delivered a frame
+        // (desktop PC with an NVIDIA GPU, laptop with an Intel GPU).
+        self.duplication = None;
         let output = self.monitor.find_current_output()?.ok_or_else(|| {
             EngineError::DisplayChanged(format!("{} was disconnected", self.monitor.device_name))
         })?;
-        self.duplication = create_duplication(&output, &self.ctx)?;
-        let now = DuplicationMode::of(&self.duplication);
+        let dup = create_duplication(&output, &self.ctx)?;
+        let now = DuplicationMode::of(&dup);
+        self.duplication = Some(dup);
         if let Some(why) = self.mode.change_to(&now) {
             return Err(EngineError::DisplayChanged(format!(
                 "{}: {why}",
@@ -493,7 +508,9 @@ impl DxgiCapturer {
 impl Drop for DxgiCapturer {
     fn drop(&mut self) {
         if self.frame_held {
-            let _ = unsafe { self.duplication.ReleaseFrame() };
+            if let Some(dup) = &self.duplication {
+                let _ = unsafe { dup.ReleaseFrame() };
+            }
         }
         if self.display_required {
             let _ = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
