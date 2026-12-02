@@ -11,8 +11,8 @@ android {
         applicationId 'dev.penflow'
         minSdk 28        // Android 9; MediaCodec async + InputDevice features
         targetSdk 34
-        versionCode 6
-        versionName '0.2.0'
+        versionCode 7
+        versionName '0.2.1'
     }
 
     // Release signing key, from the environment (the release workflow sets
