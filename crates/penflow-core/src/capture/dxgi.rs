@@ -72,6 +72,12 @@ pub struct DxgiCapturer {
 /// screen, UAC prompt, Ctrl+Alt+Del) is up.
 const REOPEN_RETRY: Duration = Duration::from_millis(250);
 
+/// After this many losses without a frame, wait [`LOSS_BACKOFF`] before
+/// each reopen, so a duplication that is lost right after every reopen
+/// isn't recreated hundreds of times a second.
+const LOSS_BACKOFF_AFTER: u32 = 10;
+const LOSS_BACKOFF: Duration = Duration::from_millis(10);
+
 /// Errors from reopening duplication that go away by themselves. While the
 /// secure desktop is shown (UAC prompt, lock screen, Ctrl+Alt+Del) a user
 /// process can't duplicate the output: `DuplicateOutput` fails with
@@ -137,8 +143,19 @@ impl LossTracker {
         *self = Self::default();
     }
 
-    pub fn keeps_losing(&self) -> bool {
+    /// At least [`Self::LIMIT`] losses, the first of them no longer than
+    /// [`Self::WINDOW`] ago. A burst that ended earlier (and was never
+    /// followed by a frame because nothing changed on screen) doesn't count.
+    pub fn keeps_losing(&self, now: Instant) -> bool {
         self.count >= Self::LIMIT
+            && self
+                .since
+                .is_some_and(|t| now.duration_since(t) <= Self::WINDOW)
+    }
+
+    /// Forget the losses so far.
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 
     pub fn count(&self) -> u32 {
@@ -287,7 +304,12 @@ impl DxgiCapturer {
     /// (see [`LossTracker`])? Then it won't work on this system and the
     /// caller should capture another way.
     pub fn keeps_losing_access(&self) -> bool {
-        self.losses.keeps_losing()
+        self.losses.keeps_losing(Instant::now())
+    }
+
+    /// Forget earlier losses, e.g. those while the secure desktop was up.
+    pub fn forget_losses(&mut self) {
+        self.losses.reset();
     }
 
     pub fn losses_without_frame(&self) -> u32 {
@@ -402,6 +424,10 @@ impl DxgiCapturer {
                 // fails until it goes away: keep the session and retry
                 // instead of ending it. Other failures end the session.
                 self.losses.lost(Instant::now());
+                if self.losses.count() > LOSS_BACKOFF_AFTER {
+                    // Lost again and again: don't reopen in a tight loop.
+                    std::thread::sleep(LOSS_BACKOFF.min(timeout));
+                }
                 match self.reinit() {
                     Ok(()) => Ok(None),
                     Err(e) if is_temporary_reopen_failure(&e) => {
@@ -619,10 +645,11 @@ mod tests {
         let start = Instant::now();
         // The GPU-partition VM: a loss every millisecond, never a frame.
         for i in 0..LossTracker::LIMIT {
-            assert!(!t.keeps_losing(), "after {i} losses");
-            t.lost(start + Duration::from_millis(i as u64));
+            let now = start + Duration::from_millis(i as u64);
+            assert!(!t.keeps_losing(now), "after {i} losses");
+            t.lost(now);
         }
-        assert!(t.keeps_losing());
+        assert!(t.keeps_losing(start + Duration::from_millis(LossTracker::LIMIT as u64)));
     }
 
     #[test]
@@ -632,18 +659,37 @@ mod tests {
         // Many losses, but a frame in between each few (fullscreen apps
         // coming and going): never a storm.
         for i in 0..(LossTracker::LIMIT * 4) {
-            t.lost(start + Duration::from_millis(i as u64));
+            let now = start + Duration::from_millis(i as u64);
+            t.lost(now);
             if i % 3 == 2 {
                 t.frame();
             }
-            assert!(!t.keeps_losing());
+            assert!(!t.keeps_losing(now));
         }
         // Losses spread out so the window keeps restarting: no storm.
         let mut t = LossTracker::default();
+        let mut now = start;
         for i in 0..(LossTracker::LIMIT * 2) {
-            t.lost(start + LossTracker::WINDOW * i + Duration::from_millis(1));
+            now = start + LossTracker::WINDOW * i + Duration::from_millis(1);
+            t.lost(now);
         }
-        assert!(!t.keeps_losing());
+        assert!(!t.keeps_losing(now));
+    }
+
+    #[test]
+    fn a_burst_that_ended_is_not_a_storm() {
+        // A real PC after a UAC prompt: a burst of losses, then nothing
+        // changes on screen, so no frame resets the count. Once the burst
+        // is older than the window it no longer means duplication is broken.
+        let mut t = LossTracker::default();
+        let start = Instant::now();
+        for i in 0..LossTracker::LIMIT {
+            t.lost(start + Duration::from_millis(i as u64));
+        }
+        assert!(t.keeps_losing(start + Duration::from_millis(100)));
+        assert!(!t.keeps_losing(start + LossTracker::WINDOW + Duration::from_millis(1)));
+        t.reset();
+        assert!(!t.keeps_losing(start + Duration::from_millis(100)));
     }
 
     #[test]

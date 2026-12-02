@@ -106,10 +106,22 @@ mod windows_capture {
         /// session is disconnected and reconnected (seen in the test VM,
         /// e.g. switching to Remote Desktop and back).
         restart_wgc: bool,
+        /// When the desktop last came back after being hidden. Losing
+        /// duplication around a lock screen or UAC prompt is expected, so
+        /// it doesn't count as "duplication doesn't work here" until
+        /// [`SECURE_DESKTOP_SETTLE`] later.
+        desktop_back_at: Option<Instant>,
     }
 
     /// How often [`Capturer::user_desktop_shown`] asks Windows.
     const DESKTOP_CHECK: Duration = Duration::from_millis(250);
+
+    /// After a lock screen or UAC prompt goes away, desktop duplication can
+    /// lose access dozens of times in a row before it delivers frames again
+    /// (seen on a desktop PC with an NVIDIA GPU). Ignore losses for this
+    /// long, so it isn't mistaken for a system where duplication never
+    /// works (the GPU-partition VM) and swapped for WGC for good.
+    const SECURE_DESKTOP_SETTLE: Duration = Duration::from_secs(5);
 
     /// Is the user's own desktop the one on screen? False while the PC is
     /// locked, at Ctrl+Alt+Del, or while a UAC prompt is up: the input
@@ -242,7 +254,17 @@ mod windows_capture {
                 backend,
                 desktop: None,
                 restart_wgc: false,
+                desktop_back_at: None,
             }
+        }
+
+        /// May a duplication that keeps losing access be replaced by WGC
+        /// now? Not while the secure desktop is up, nor shortly after.
+        fn losses_mean_broken(&self) -> bool {
+            !matches!(self.desktop, Some((false, _)))
+                && self
+                    .desktop_back_at
+                    .map_or(true, |t| t.elapsed() >= SECURE_DESKTOP_SETTLE)
         }
 
         /// [`user_desktop_shown`], asked at most every 250 ms. Logs changes.
@@ -253,20 +275,25 @@ mod windows_capture {
                 }
             }
             let shown = user_desktop_shown();
-            match self.desktop {
-                Some((before, _)) if before == shown => {}
-                None if shown => {}
-                _ => eprintln!(
+            // Until the first check the desktop counts as shown.
+            let before = !matches!(self.desktop, Some((false, _)));
+            if shown != before {
+                eprintln!(
                     "[capture] {}",
                     if shown {
                         "the desktop is back on screen"
                     } else {
                         "the PC is locked or a secure desktop (UAC prompt) is up; streaming black"
                     }
-                ),
-            }
-            if shown && matches!(self.desktop, Some((false, _))) {
-                self.restart_wgc = matches!(self.backend, Backend::Wgc(_));
+                );
+                // Losses so far belonged to the other desktop.
+                if let Backend::Dxgi(d) = &mut self.backend {
+                    d.forget_losses();
+                }
+                if shown {
+                    self.restart_wgc = matches!(self.backend, Backend::Wgc(_));
+                    self.desktop_back_at = Some(Instant::now());
+                }
             }
             self.desktop = Some((shown, Instant::now()));
             shown
@@ -310,6 +337,7 @@ mod windows_capture {
         /// `DisplayChanged` and the next session starts with WGC.
         pub fn acquire_frame(&mut self, timeout: Duration) -> EngineResult<Option<Frame<'_>>> {
             let switch = matches!(&self.backend, Backend::Dxgi(d) if d.keeps_losing_access())
+                && self.losses_mean_broken()
                 && forced() != Some(Forced::Dda)
                 && !WGC_FAILED.load(Ordering::Acquire);
             if switch {
