@@ -108,6 +108,13 @@ jobs:
           $bad = $deps | Select-String -Pattern 'VCRUNTIME|MSVCP' | ForEach-Object { $_.Line.Trim() }
           if ($bad) { throw "penflow-gui.exe needs the VC++ runtime: $($bad -join ', ')" }
           Write-Host "penflow-gui.exe has no VC++ runtime imports"
+          # Two-GPU laptops: without these exports the virtual display's
+          # NVIDIA encoder can't be created (see src-tauri/build.rs).
+          $exports = & $dumpbin.FullName /nologo /exports target/release/penflow-gui.exe | Out-String
+          foreach ($sym in 'NvOptimusEnablement', 'AmdPowerXpressRequestHighPerformance') {
+            if ($exports -notmatch $sym) { throw "penflow-gui.exe doesn't export $sym" }
+          }
+          Write-Host "penflow-gui.exe asks for the dedicated GPU"
 
       - name: Locate MSI
         id: msi

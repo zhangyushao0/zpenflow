@@ -20,6 +20,23 @@ use tauri::{
 use crate::service::{Service, ServiceState};
 use crate::settings::{Settings, SharedSettings};
 
+/// Ask NVIDIA's Optimus driver to run Penflow on the dedicated GPU of a
+/// two-GPU laptop. There the virtual display is on the NVIDIA adapter, so
+/// that's where we capture and encode, but NVIDIA's encoder MFT can't be
+/// created (0x8000FFFF, or it isn't even listed) from a process Windows put
+/// on the integrated GPU, its default for an ordinary app: the tablet got
+/// no picture. Measured on an Iris Xe + RTX 2050 laptop. Mirroring the
+/// laptop panel still works: duplication is refused for a process on the
+/// dedicated GPU, and capture falls back to Windows.Graphics.Capture on the
+/// integrated GPU (penflow-core's `Capturer`). Exported by build.rs.
+#[no_mangle]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+/// The same request for AMD switchable graphics.
+#[no_mangle]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 struct AppState {
     settings: SharedSettings,
     service: Arc<Service>,

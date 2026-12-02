@@ -263,10 +263,19 @@ async fn video_session_streams_frames() {
     use penflow_protocol::{MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME};
     use penflow_sim::headless::VideoOptions;
     let factory = penflow_core::d3d11::create_dxgi_factory().expect("factory");
+    // PENFLOW_TEST_DISPLAY=\\.\DISPLAYn picks the display (e.g. the virtual
+    // one); otherwise the first attached one.
+    let wanted = std::env::var("PENFLOW_TEST_DISPLAY").ok();
     let monitor = penflow_core::monitors::enumerate(&factory)
         .expect("monitors")
         .into_iter()
-        .find(|m| m.attached_to_desktop && !m.adapter_is_software)
+        .find(|m| {
+            m.attached_to_desktop
+                && !m.adapter_is_software
+                && wanted
+                    .as_ref()
+                    .map_or(true, |w| w.eq_ignore_ascii_case(&m.device_name))
+        })
         .expect("attached display");
     let rec = RecordingSink::new();
     let r2 = rec.clone();
