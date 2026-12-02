@@ -814,7 +814,7 @@ export default function App() {
                         </MessageBarTitle>
                         {vmultiInstallError
                             ? vmultiInstallError
-                            : "The bundled VMulti pen driver is missing — pen strokes will fall back to a lower-precision path with visible jitter on zoomed strokes. The MSI installer normally installs it; click Install if that step was skipped or blocked. UAC will prompt once."}
+                            : "The bundled VMulti pen driver is missing, so the pen goes through Windows' synthetic pointer instead. Drawing apps handle that poorly: Krita misses some strokes, and positions are less precise. The installer normally sets the driver up; click Install if that step was skipped or blocked. UAC will prompt once."}
                     </MessageBarBody>
                     <MessageBarActions>
                         {vmultiInstalling
