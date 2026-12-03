@@ -64,3 +64,29 @@ Hardware tests (`cargo test -p penflow-core -- --include-ignored`, and
   `tscon` with `/password:` is rejected. The disconnect/reconnect also stops
   Windows.Graphics.Capture sessions; Penflow restarts WGC when the desktop
   comes back.
+
+## Windows 10 VM
+
+Some bugs only show on Windows 10 (#47: `SetDisplayConfig` rejects flags
+that Windows 11 accepts). A second VM runs Windows 10 22H2:
+
+```powershell
+.\New-PenflowTestVM.ps1 -VmName penflow-win10 -IsoPath <Windows 10 Enterprise evaluation ISO> -Width 1920 -Height 1080
+```
+
+Install the release MSI in it over PowerShell Direct (`msiexec /i ... /qn`).
+
+- To reproduce "the virtual display never joins the desktop", make Windows
+  remember "PC screen only" first: with the virtual display enabled, call
+  `SetDisplayConfig(0, NULL, 0, NULL, SDC_APPLY | SDC_TOPOLOGY_INTERNAL)`,
+  then disable it. The next enable leaves the new monitor detached until
+  something extends the desktop.
+- `pnputil /enable-device` can fail there with "device is not connected";
+  use Penflow's `vdd\devcon.exe enable @ROOT\DISPLAY\0000`.
+- A GPU partition from a Windows 11 host shows the GPU in the guest, but
+  `D3D11CreateDevice` fails on it (E_FAIL), so capture and encoding can't
+  be tested in the Windows 10 VM. Display topology and the virtual display
+  driver can. Without the partition the virtual display runs on the
+  Microsoft Basic Render Driver, which Penflow skips as a software adapter.
+- Two VMs with GPU partitions need more memory than the host may have free
+  (static memory); shut the other one down first.
