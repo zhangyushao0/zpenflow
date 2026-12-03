@@ -24,6 +24,8 @@ pub mod monitors;
 #[cfg(windows)]
 pub mod sdr_white_level;
 #[cfg(windows)]
+pub mod sysinfo;
+#[cfg(windows)]
 pub mod tonemap_blit;
 
 pub mod inject;
