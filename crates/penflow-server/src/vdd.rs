@@ -45,6 +45,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -58,7 +59,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::Display::{
     SetDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_VIRTUAL_MODE_AWARE,
-    SDC_VIRTUAL_REFRESH_RATE_AWARE,
+    SDC_VIRTUAL_REFRESH_RATE_AWARE, SET_DISPLAY_CONFIG_FLAGS,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{
@@ -504,8 +505,8 @@ pub async fn wait_for_virtual_monitor(
         {
             let elapsed_ms = start.elapsed().as_millis();
             match extend_desktop_to_available_displays() {
-                Ok(()) => status_timeline.push(format!(
-                    "+{elapsed_ms:>5}ms display topology: requested SDC_TOPOLOGY_EXTEND"
+                Ok(flags) => status_timeline.push(format!(
+                    "+{elapsed_ms:>5}ms display topology: requested extend ({flags})"
                 )),
                 Err(e) => status_timeline.push(format!(
                     "+{elapsed_ms:>5}ms display topology: extend failed: {e}"
@@ -594,20 +595,57 @@ fn monitor_key(m: &MonitorInfo) -> String {
     format!("{}:{}", m.adapter_luid, m.device_name)
 }
 
-fn extend_desktop_to_available_displays() -> Result<(), VddError> {
-    let flags = SDC_APPLY
-        | SDC_TOPOLOGY_EXTEND
-        | SDC_ALLOW_CHANGES
-        | SDC_VIRTUAL_MODE_AWARE
-        | SDC_VIRTUAL_REFRESH_RATE_AWARE;
-    let code = unsafe { SetDisplayConfig(None, None, flags) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(VddError::DisplayConfig(format!(
-            "SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {code}: {}",
+/// Flag sets for the extend request, tried in order. Windows 10 rejects
+/// the first two with ERROR_INVALID_PARAMETER: `SDC_VIRTUAL_REFRESH_RATE_AWARE`
+/// exists only on Windows 11, and Windows 10 refuses `SDC_ALLOW_CHANGES`
+/// together with a topology flag. Without a working extend, a VDD monitor
+/// that Windows keeps detached (the saved layout for these displays is
+/// "PC screen only") never joins the desktop (#47).
+const EXTEND_FLAG_SETS: [(SET_DISPLAY_CONFIG_FLAGS, &str); 3] = [
+    (
+        SET_DISPLAY_CONFIG_FLAGS(
+            SDC_APPLY.0
+                | SDC_TOPOLOGY_EXTEND.0
+                | SDC_ALLOW_CHANGES.0
+                | SDC_VIRTUAL_MODE_AWARE.0
+                | SDC_VIRTUAL_REFRESH_RATE_AWARE.0,
+        ),
+        "APPLY|TOPOLOGY_EXTEND|ALLOW_CHANGES|VIRTUAL_MODE_AWARE|VIRTUAL_REFRESH_RATE_AWARE",
+    ),
+    (
+        SET_DISPLAY_CONFIG_FLAGS(SDC_APPLY.0 | SDC_TOPOLOGY_EXTEND.0 | SDC_VIRTUAL_MODE_AWARE.0),
+        "APPLY|TOPOLOGY_EXTEND|VIRTUAL_MODE_AWARE",
+    ),
+    (
+        SET_DISPLAY_CONFIG_FLAGS(SDC_APPLY.0 | SDC_TOPOLOGY_EXTEND.0),
+        "APPLY|TOPOLOGY_EXTEND",
+    ),
+];
+
+/// Index into [`EXTEND_FLAG_SETS`] of the first set this Windows accepts,
+/// so later requests don't repeat the rejected ones.
+static EXTEND_FLAG_SET: AtomicUsize = AtomicUsize::new(0);
+
+/// Ask Windows to extend the desktop to every connected display. Returns
+/// the flags that were accepted.
+fn extend_desktop_to_available_displays() -> Result<&'static str, VddError> {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    let mut i = EXTEND_FLAG_SET.load(Ordering::Relaxed);
+    loop {
+        let (flags, name) = EXTEND_FLAG_SETS[i];
+        let code = unsafe { SetDisplayConfig(None, None, flags) };
+        if code == 0 {
+            EXTEND_FLAG_SET.store(i, Ordering::Relaxed);
+            return Ok(name);
+        }
+        if code == ERROR_INVALID_PARAMETER && i + 1 < EXTEND_FLAG_SETS.len() {
+            i += 1;
+            continue;
+        }
+        return Err(VddError::DisplayConfig(format!(
+            "SetDisplayConfig({name}) returned {code}: {}",
             std::io::Error::from_raw_os_error(code)
-        )))
+        )));
     }
 }
 
