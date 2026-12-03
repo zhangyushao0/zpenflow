@@ -235,10 +235,11 @@ mod windows_capture {
                 Ok(d) => return Ok(Self::with(Backend::Dxgi(d))),
                 Err(e) => e,
             };
-            if !super::dxgi::is_unsupported_here(&dda_err)
-                || forced() == Some(Forced::Dda)
-                || WGC_FAILED.load(Ordering::Acquire)
-            {
+            // Without duplication there is nothing else to try, so WGC gets
+            // another chance with every new capturer even if it failed
+            // before (the session retries every second; a failed
+            // CreateForMonitor is quick).
+            if !super::dxgi::is_unsupported_here(&dda_err) || forced() == Some(Forced::Dda) {
                 return Err(dda_err);
             }
             eprintln!(
@@ -256,7 +257,10 @@ mod windows_capture {
                 Err(e) => {
                     eprintln!("[capture] Windows.Graphics.Capture failed too ({e})");
                     WGC_FAILED.store(true, Ordering::Release);
-                    Err(dda_err)
+                    Err(EngineError::CaptureUnavailable {
+                        duplication: Box::new(dda_err),
+                        wgc: Box::new(e),
+                    })
                 }
             }
         }

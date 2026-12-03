@@ -366,6 +366,7 @@ fn main() -> std::process::ExitCode {
             std::process::id()
         );
         let _ = penflow_server::logfile::redirect_stderr(&dir, 5, &header);
+        eprintln!("[gui] {}", penflow_core::sysinfo::summary());
     }
 
     let initial_settings = settings::load();

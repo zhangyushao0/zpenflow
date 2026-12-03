@@ -55,6 +55,17 @@ pub enum EngineError {
     #[error("DXGI Output Duplication access lost; reinit failed too")]
     AccessLostUnrecoverable,
 
+    /// Desktop duplication was refused for this process and the
+    /// Windows.Graphics.Capture fallback failed as well.
+    #[error(
+        "screen capture could not start: desktop duplication: {duplication}; \
+         Windows.Graphics.Capture: {wgc}"
+    )]
+    CaptureUnavailable {
+        duplication: Box<EngineError>,
+        wgc: Box<EngineError>,
+    },
+
     /// The captured display changed under a running capture: resolution,
     /// rotation, or it was unplugged. The encoder is sized for the old
     /// mode, so the session has to start over to pick up the new one.

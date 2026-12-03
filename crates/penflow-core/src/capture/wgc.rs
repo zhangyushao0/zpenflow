@@ -19,15 +19,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{factory, Interface};
+use windows::core::{factory, Interface, BOOL};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -47,6 +51,37 @@ unsafe impl Send for WgcCapturer {}
 /// Frames waiting in the pool. The pool is created with 2 buffers; WGC
 /// drops frames when both are held, so frames are closed promptly.
 const POOL_BUFFERS: i32 = 2;
+
+/// GDI's device name (`\\.\DISPLAY1`) for a monitor handle.
+fn gdi_monitor_name(h: HMONITOR) -> Option<String> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(h, &mut info as *mut _ as *mut MONITORINFO) }
+        .as_bool()
+        .then(|| {
+            let n = info.szDevice.iter().position(|&c| c == 0).unwrap_or(32);
+            String::from_utf16_lossy(&info.szDevice[..n])
+        })
+}
+
+/// The monitor handle GDI has for a display, looked up by device name.
+fn gdi_monitor(device_name: &str) -> Option<HMONITOR> {
+    unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        (*(l.0 as *mut Vec<HMONITOR>)).push(h);
+        true.into()
+    }
+    let mut all: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut all as *mut _ as isize),
+        );
+    }
+    all.into_iter()
+        .find(|&h| gdi_monitor_name(h).as_deref() == Some(device_name))
+}
 
 /// Set by the `FrameArrived` handler, cleared by the capture thread.
 #[derive(Default)]
@@ -105,8 +140,29 @@ impl WgcCapturer {
             .Monitor;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .api("GraphicsCaptureItem activation factory")?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmonitor) }
-            .api("IGraphicsCaptureItemInterop::CreateForMonitor")?;
+        let item: GraphicsCaptureItem = match unsafe { interop.CreateForMonitor(hmonitor) } {
+            Ok(item) => item,
+            Err(e) => {
+                // #47: on a Windows 10 laptop with two GPUs this failed with
+                // E_FAIL for the HMONITOR DXGI reports. Try the one GDI has
+                // for the same display, and log both for the next report.
+                let gdi = gdi_monitor(&monitor.device_name);
+                eprintln!(
+                    "[wgc] CreateForMonitor({}) failed for the HMONITOR from DXGI ({:#x}, GDI name {:?}): {e}; \
+                     GDI's HMONITOR for it: {}",
+                    monitor.device_name,
+                    hmonitor.0 as usize,
+                    gdi_monitor_name(hmonitor),
+                    gdi.map_or("none".into(), |h| format!("{:#x}", h.0 as usize)),
+                );
+                match gdi.filter(|&h| h != hmonitor) {
+                    Some(h) => unsafe { interop.CreateForMonitor(h) }
+                        .inspect(|_| eprintln!("[wgc] GDI's HMONITOR works"))
+                        .api("IGraphicsCaptureItemInterop::CreateForMonitor")?,
+                    None => return Err(e).api("IGraphicsCaptureItemInterop::CreateForMonitor"),
+                }
+            }
+        };
         let size = item.Size().api("GraphicsCaptureItem::Size")?;
 
         let dxgi_device: IDXGIDevice = ctx.device.cast().api("ID3D11Device -> IDXGIDevice")?;
