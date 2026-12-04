@@ -178,6 +178,56 @@ fn set_d3dkmt_process_priority(priority: i32) {
     }
 }
 
+/// Compile an HLSL shader. The returned bytecode borrows the blob, so keep
+/// the blob alive while the bytecode is in use.
+pub(crate) fn compile_hlsl(
+    src: &str,
+    entry: &str,
+    target: &str,
+) -> EngineResult<(windows::Win32::Graphics::Direct3D::ID3DBlob, &'static [u8])> {
+    let entry_c = std::ffi::CString::new(entry).map_err(|_| EngineError::NotInitialized)?;
+    let target_c = std::ffi::CString::new(target).map_err(|_| EngineError::NotInitialized)?;
+    let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+    let mut errors: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+    let hr = unsafe {
+        windows::Win32::Graphics::Direct3D::Fxc::D3DCompile(
+            src.as_ptr() as *const _,
+            src.len(),
+            None,
+            None,
+            None,
+            windows::core::PCSTR(entry_c.as_ptr() as *const u8),
+            windows::core::PCSTR(target_c.as_ptr() as *const u8),
+            windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut blob,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = hr {
+        if let Some(err_blob) = errors {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    err_blob.GetBufferPointer() as *const u8,
+                    err_blob.GetBufferSize(),
+                )
+            };
+            let msg = String::from_utf8_lossy(bytes);
+            eprintln!("[d3d11] D3DCompile error: {msg}");
+        }
+        return Err(EngineError::Win32(e));
+    }
+    let blob = blob.ok_or_else(|| {
+        EngineError::Win32(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_FAIL,
+        ))
+    })?;
+    let bytecode: &'static [u8] = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+    };
+    Ok((blob, bytecode))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

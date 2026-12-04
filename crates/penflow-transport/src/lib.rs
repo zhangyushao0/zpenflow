@@ -1,6 +1,6 @@
 //! Transport abstraction over the PC↔Android byte stream.
 //!
-//! See `docs/design.md` §8 for the full transport design. Today: one
+//! See `docs/history/design.md` §8 for the full transport design. Today: one
 //! implementation, [`adb::AdbLocalAbstractTransport`], which exposes a TCP
 //! port over an ADB reverse tunnel to a `localabstract:` socket on the
 //! device. Future raw-USB transport adds a single new module without

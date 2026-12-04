@@ -41,9 +41,8 @@
 //!   whether the new monitor came up under a name our `looks_virtual`
 //!   heuristic doesn't match.
 
+use penflow_core::win::wide_z;
 use std::env;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -700,7 +699,7 @@ pub fn force_monitor_mode(
 }
 
 /// Helper sub-mode entry point. Call from `main.rs` / `run_session.rs`
-/// at the very top — before tokio, before anything else — when argv[1]
+/// at the very top — before tokio, before anything else — when `argv[1]`
 /// is `--vdd-helper`. The function does the requested CM operation and
 /// returns an `ExitCode` for the helper process to surface.
 ///
@@ -771,11 +770,6 @@ pub fn helper_main(args: &[String]) -> ExitCode {
             devcon.display(),
             inf_path.display()
         ));
-        // Hide devcon's console window. The elevated helper itself is
-        // GUI-subsystem with no console attached, so any console child
-        // it spawns gets a fresh popup unless we set CREATE_NO_WINDOW.
-        #[cfg(windows)]
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
         let mut cmd;
         if action == "install" {
             // The bundled script installs the driver on an existing node
@@ -806,11 +800,9 @@ pub fn helper_main(args: &[String]) -> ExitCode {
             // devcon remove takes the hardware ID, not the .inf path.
             cmd.args(["remove", "Root\\MttVDD"]);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        // The elevated helper is GUI-subsystem with no console, so a
+        // console child would get a fresh popup.
+        penflow_core::win::hidden(&mut cmd);
         let r = cmd.status();
         return match r {
             Ok(s) if s.success() => {
@@ -1402,12 +1394,7 @@ fn devcon_action(action: &str, instance_id: &str) -> Result<(), VddError> {
     let target = format!("@{instance_id}");
     let mut cmd = std::process::Command::new(&devcon);
     cmd.args([action, &target]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    penflow_core::win::hidden(&mut cmd);
     match cmd.output() {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1602,10 +1589,6 @@ fn run_helper_elevated(action: &str, instance_id: &str) -> Result<(), VddError> 
             code: Some(code as i32),
         })
     }
-}
-
-fn wide_z(s: impl AsRef<OsStr>) -> Vec<u16> {
-    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

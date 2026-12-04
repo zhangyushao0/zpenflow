@@ -1,9 +1,8 @@
 //! Pen-button binding model (OTD-inspired, design.md §6.6).
 //!
 //! A `Binding` is "what to do when this pen button changes state". The
-//! predecessor hardcoded `Ctrl/Shift/E` in `pen_injector.py`; the rewrite
-//! makes that the **default profile** so the GUI can later expose binding
-//! customization (Wave 4) without touching the engine hot path.
+//! predecessor hardcoded `Ctrl/Shift/E` in `pen_injector.py`; here that is
+//! the **default profile**, and the GUI's bindings replace it per session.
 //!
 //! Why these specific shapes:
 //!   - `KeyTap` for buttons like "press 'E' to toggle eraser" — Krita
@@ -15,7 +14,11 @@
 //!   - `EraserToggle` flips the WinRT `Inverted` bit on subsequent pen
 //!     samples; design §6.6 calls this out as cleaner than tapping `E`.
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_E, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_E, VK_END, VK_ESCAPE, VK_HOME,
+    VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
+};
 
 /// Which physical mouse button a `Binding::MouseButton` synthesises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,77 @@ impl PenButtonProfile {
             tertiary: Binding::KeyTap(VK_E),
             tip_threshold: 0.0,
         }
+    }
+}
+
+/// Parse a `+`-separated key combo like "Ctrl+Shift+E" into ordered VKs.
+/// Returns `None` if any token fails to resolve. Empty input → `Some(vec![])`
+/// — caller should treat that the same as an unrecognised binding.
+pub fn key_combo(spec: &str) -> Option<Vec<VIRTUAL_KEY>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for tok in trimmed.split('+') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(key_from_name(t)?);
+    }
+    Some(out)
+}
+
+/// Map one key name (modifier or single key) to a Win32 `VIRTUAL_KEY`.
+/// Case-insensitive on letter / modifier names. Returns `None` for
+/// unknown tokens — caller decides the fallback (skip / abort the
+/// whole combo / log).
+pub fn key_from_name(name: &str) -> Option<VIRTUAL_KEY> {
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        // Modifiers, including the JS KeyboardEvent.code aliases the UI
+        // can produce ("Meta" → Win key on macOS-style hardware).
+        "CTRL" | "CONTROL" => Some(VK_CONTROL),
+        "SHIFT" => Some(VK_SHIFT),
+        "ALT" | "MENU" | "OPTION" => Some(VK_MENU),
+        "WIN" | "META" | "LWIN" | "CMD" | "COMMAND" | "SUPER" => Some(VK_LWIN),
+        // Whitespace + edit keys.
+        "SPACE" | " " => Some(VK_SPACE),
+        "TAB" => Some(VK_TAB),
+        "ENTER" | "RETURN" => Some(VK_RETURN),
+        "ESC" | "ESCAPE" => Some(VK_ESCAPE),
+        "BACKSPACE" | "BACK" => Some(VK_BACK),
+        "DEL" | "DELETE" => Some(VK_DELETE),
+        "INS" | "INSERT" => Some(VK_INSERT),
+        "HOME" => Some(VK_HOME),
+        "END" => Some(VK_END),
+        "PAGEUP" | "PRIOR" => Some(VK_PRIOR),
+        "PAGEDOWN" | "NEXT" => Some(VK_NEXT),
+        // Arrow keys, including KeyboardEvent.key style ("ArrowUp").
+        "UP" | "ARROWUP" => Some(VK_UP),
+        "DOWN" | "ARROWDOWN" => Some(VK_DOWN),
+        "LEFT" | "ARROWLEFT" => Some(VK_LEFT),
+        "RIGHT" | "ARROWRIGHT" => Some(VK_RIGHT),
+        // F1..F24.
+        s if s.starts_with('F') && s.len() <= 3 => {
+            let n: u16 = s[1..].parse().ok()?;
+            if (1..=24).contains(&n) {
+                // VK_F1 = 0x70, VK_F2 = 0x71, … VK_F24 = 0x87.
+                Some(VIRTUAL_KEY(0x6F + n))
+            } else {
+                None
+            }
+        }
+        // Single ASCII letter A..Z → VK code = the byte itself.
+        s if s.len() == 1 && s.chars().all(|c| c.is_ascii_alphabetic()) => {
+            Some(VIRTUAL_KEY(s.as_bytes()[0] as u16))
+        }
+        // Single digit 0..9 → VK code = the byte itself.
+        s if s.len() == 1 && s.chars().all(|c| c.is_ascii_digit()) => {
+            Some(VIRTUAL_KEY(s.as_bytes()[0] as u16))
+        }
+        _ => None,
     }
 }
 

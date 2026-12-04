@@ -20,10 +20,8 @@
 use std::ffi::CString;
 
 use windows::core::PCSTR;
-use windows::Win32::Foundation::E_FAIL;
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_PRIMITIVE_TOPOLOGY,
+    D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_PRIMITIVE_TOPOLOGY,
 };
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11BlendState, ID3D11Buffer, ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState,
@@ -43,7 +41,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 use crate::capture::cursor_shape::CursorShape;
-use crate::d3d11::D3d11Context;
+use crate::d3d11::{compile_hlsl, D3d11Context};
 use crate::error::{EngineError, EngineResult};
 
 const VERTEX_HLSL: &str = r#"
@@ -519,51 +517,6 @@ fn compute_clipped_quad(
         v_t,
         v_b,
     })
-}
-
-pub(crate) fn compile_hlsl(
-    src: &str,
-    entry: &str,
-    target: &str,
-) -> EngineResult<(ID3DBlob, &'static [u8])> {
-    let entry_c = CString::new(entry).map_err(|_| EngineError::NotInitialized)?;
-    let target_c = CString::new(target).map_err(|_| EngineError::NotInitialized)?;
-    let mut blob: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    let hr = unsafe {
-        D3DCompile(
-            src.as_ptr() as *const _,
-            src.len(),
-            None,
-            None,
-            None,
-            PCSTR(entry_c.as_ptr() as *const u8),
-            PCSTR(target_c.as_ptr() as *const u8),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut blob,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = hr {
-        if let Some(err_blob) = errors {
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    err_blob.GetBufferPointer() as *const u8,
-                    err_blob.GetBufferSize(),
-                )
-            };
-            let msg = String::from_utf8_lossy(bytes);
-            eprintln!("[cursor_blit] D3DCompile error: {msg}");
-        }
-        return Err(EngineError::Win32(e));
-    }
-    let blob =
-        blob.ok_or_else(|| EngineError::Win32(windows::core::Error::from_hresult(E_FAIL)))?;
-    let bytecode: &'static [u8] = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-    };
-    Ok((blob, bytecode))
 }
 
 #[cfg(test)]

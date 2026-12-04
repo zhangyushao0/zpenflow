@@ -77,4 +77,4 @@ Fix a bug by first writing a test that fails because of it, at the lowest layer 
 
 - `cargo fmt --all` is the formatter; `cargo clippy -- -D warnings` is the lint bar.
 - Code, comments, docs and commit messages are in English. Issues can be in English or Chinese.
-- Design notes: [`docs/design.md`](docs/design.md).
+- Design: [`ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/redesign-0.3.md`](docs/redesign-0.3.md); older notes in [`docs/history/`](docs/history/).

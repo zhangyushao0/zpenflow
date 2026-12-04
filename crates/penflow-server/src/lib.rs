@@ -1,6 +1,6 @@
 //! Penflow session orchestrator.
 //!
-//! See `docs/design.md` §9. This crate ties together the engine
+//! See `ARCHITECTURE.md` ("A session"). This crate ties together the engine
 //! ([`penflow_core::Engine`]), the transport
 //! ([`penflow_transport::Transport`]), and the wire protocol
 //! ([`penflow_protocol`]) into a single tokio-driven session loop.

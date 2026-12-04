@@ -100,7 +100,7 @@ pub fn replay_offline(
                     pe.y_norm,
                     pe.pressure,
                     pe.buttons,
-                    if pe.tool == 1 { " eraser" } else { "" }
+                    if pe.is_eraser() { " eraser" } else { "" }
                 ))
             }
             MSG_TOUCH_EVENT => {
@@ -135,11 +135,11 @@ pub fn replay_offline(
 
 pub fn phase_name(p: u8) -> &'static str {
     match p {
-        0 => "hover",
-        1 => "down",
-        2 => "move",
-        3 => "up",
-        4 => "leave",
+        PenEvent::HOVER => "hover",
+        PenEvent::DOWN => "down",
+        PenEvent::MOVE => "move",
+        PenEvent::UP => "up",
+        PenEvent::LEAVE => "leave",
         _ => "?",
     }
 }

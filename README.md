@@ -170,12 +170,13 @@ zpenflow/
 └── docs/                        design + research notes
 ```
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for crate boundaries and the `Transport` / `EncoderBackend` trait shapes, and [`docs/design.md`](docs/design.md) for the full architectural rationale.
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for how the pieces fit, and [`docs/redesign-0.3.md`](docs/redesign-0.3.md) for the full architectural rationale.
 
 ## Documentation
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — workspace + crate map, public traits.
-- [`docs/design.md`](docs/design.md) — authoritative design doc (capture pipeline, wire format, error taxonomy).
+- [`docs/redesign-0.3.md`](docs/redesign-0.3.md) — the 0.3 design: media routes, media worker, session reliability, latency, input.
+- [`docs/history/`](docs/history/) — the original design and bring-up notes.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — dev setup, lint / test commands, branching.
 
 ## Prior art & influences
@@ -188,7 +189,7 @@ Penflow is genuinely first-mover in the *PC → Wacom Movink Pad with Windows In
 - [**OpenTabletDriver**](https://github.com/OpenTabletDriver/OpenTabletDriver) — pen-input data model, binding semantics.
 - [**Virtual Display Driver**](https://github.com/VirtualDrivers/Virtual-Display-Driver) — bundled MttVDD for non-mirroring extended-desktop mode.
 
-See [`docs/design.md`](docs/design.md) §3 for what we borrowed from each.
+See [`docs/history/design.md`](docs/history/design.md) §3 for what we borrowed from each.
 
 ## Contributing
 

@@ -1,7 +1,7 @@
 //! Wire-format constants, typed messages, and framing codec shared between PC
 //! server and Android client.
 //!
-//! See `docs/design.md` §7 for the full message catalogue. Byte layouts MUST
+//! See `docs/history/design.md` §7 for the full message catalogue. Byte layouts MUST
 //! match `android/app/src/main/java/dev/penflow/Protocol.kt` exactly — the
 //! tests in this file only verify the Rust side; cross-version drift is caught
 //! by the integration tests in `penflow-server` against a real client.
@@ -433,7 +433,7 @@ impl VideoFrame {
 pub struct PenEvent {
     /// Android `eventTime` in nanoseconds (monotonic-since-boot).
     pub ts_ns: i64,
-    /// Phase: 0=hover, 1=down, 2=move, 3=up, 4=leave.
+    /// One of [`PenEvent::HOVER`] .. [`PenEvent::LEAVE`].
     pub phase: u8,
     /// Normalized X in `[0, 1]` over the Android display.
     pub x_norm: f32,
@@ -447,11 +447,41 @@ pub struct PenEvent {
     pub tilt_y: f32,
     /// Bit 0=barrel1, bit 1=barrel2, bit 2=tertiary.
     pub buttons: u8,
-    /// 0=tip, 1=eraser end.
+    /// [`PenEvent::TIP`] or [`PenEvent::ERASER`].
     pub tool: u8,
 }
 
 impl PenEvent {
+    /// `phase`: in range, not touching.
+    pub const HOVER: u8 = 0;
+    /// `phase`: the tip touched down.
+    pub const DOWN: u8 = 1;
+    /// `phase`: moving while touching.
+    pub const MOVE: u8 = 2;
+    /// `phase`: the tip lifted, still in range.
+    pub const UP: u8 = 3;
+    /// `phase`: the pen left the range.
+    pub const LEAVE: u8 = 4;
+    /// `tool`: the tip.
+    pub const TIP: u8 = 0;
+    /// `tool`: the eraser end.
+    pub const ERASER: u8 = 1;
+
+    /// The pen is within hover range (every phase but leave).
+    pub fn in_range(&self) -> bool {
+        self.phase != Self::LEAVE
+    }
+
+    /// The pen touches the screen (down or move).
+    pub fn in_contact(&self) -> bool {
+        matches!(self.phase, Self::DOWN | Self::MOVE)
+    }
+
+    /// The eraser end is in use.
+    pub fn is_eraser(&self) -> bool {
+        self.tool == Self::ERASER
+    }
+
     /// Wire size in bytes.
     pub const SIZE: usize = 8 + 1 + 4 + 4 + 4 + 4 + 4 + 1 + 1; // 31
 

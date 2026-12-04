@@ -12,12 +12,10 @@
 //! Shutdown removes the reverse rule so subsequent runs / other tools can
 //! re-bind the local-abstract name.
 //!
-//! HANDOFF §4.4 calls out the trap that ADB happily accepts a TCP `connect()`
-//! while the Android app is still launching — the server then sits waiting
-//! for `HELLO_ANDROID` that never comes. Today we punt on that (the
-//! `HELLO_ANDROID` read times out and the operator restarts); design §7.3's
-//! `READY_BYTE = 0xA5` probe is still TODO and lands when the Android client
-//! adds support.
+//! ADB accepts a TCP `connect()` for the reverse rule even while the
+//! Android app is not there yet, so an accepted connection is not a tablet
+//! until `HELLO_ANDROID` arrives. The session waits for it with a deadline
+//! (`HELLO_TIMEOUT`) and goes back to listening.
 
 use std::io::{self, Read};
 use std::process::{Child, Command, Output, Stdio};

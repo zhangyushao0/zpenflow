@@ -80,14 +80,24 @@ fn open_log_folder() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Runs off the UI thread: creating or deleting the admin task can wait
+/// on a UAC prompt. The OS side effects go first, so a failure (UAC
+/// declined) leaves the saved settings matching what the OS does.
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     new: Settings,
 ) -> Result<(), String> {
     settings::validate(&new)?;
-    settings::save(&new).map_err(|e| e.to_string())?;
+    let saved = new.clone();
+    tokio::task::spawn_blocking(move || {
+        apply_os_settings(&saved)?;
+        settings::save(&saved).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))??;
+
     let old_language = state.settings.read().expect("settings poisoned").language;
     *state.settings.write().expect("settings poisoned") = new.clone();
     if new.language != old_language {
@@ -97,10 +107,14 @@ fn save_settings(
             let _ = items.quit.set_text(quit);
         }
     }
+    Ok(())
+}
 
-    // Apply OS-level side-effects of the (run_as_admin × autostart)
-    // matrix immediately. The other settings (bitrate / fps / bindings)
-    // take effect on the next session reconnect.
+/// Apply the settings that live in the OS rather than in the settings
+/// file. The others (bitrate, fps, bindings) take effect on the next
+/// session.
+fn apply_os_settings(new: &Settings) -> Result<(), String> {
+    // The (run_as_admin × autostart) matrix:
     //
     //   run_as_admin | autostart || HKCU Run | Scheduled task (RL=HIGHEST)
     //   -------------+-----------++---------+----------------------------
@@ -117,32 +131,25 @@ fn save_settings(
     // run_as_admin then elevates through UAC on each launch, and
     // autostart uses the Run key.
     let task_allowed = os::admin_task_allowed();
-    if uses_admin_task(&new, task_allowed) {
+    if uses_admin_task(new, task_allowed) {
         // Drop any HKCU Run autostart — the task replaces it. Doing
         // this first means a failure to set up the task leaves the
         // user without a duplicate launcher.
-        if let Err(e) = os::set_autostart(false) {
-            return Err(format!("autostart cleanup failed: {e}"));
-        }
-        if let Err(e) = os::create_admin_task(new.autostart) {
-            return Err(format!("admin task create failed: {e}"));
-        }
+        os::set_autostart(false).map_err(|e| format!("autostart cleanup failed: {e}"))?;
+        os::create_admin_task(new.autostart)
+            .map_err(|e| format!("admin task create failed: {e}"))?;
     } else {
         // Tear down any leftover scheduled task (one UAC if currently
         // unelevated and the task exists; no-op if absent).
-        if let Err(e) = os::delete_admin_task() {
-            return Err(format!("admin task delete failed: {e}"));
-        }
-        if let Err(e) = os::set_autostart(wants_run_key(&new, task_allowed)) {
-            return Err(format!("autostart toggle failed: {e}"));
-        }
+        os::delete_admin_task().map_err(|e| format!("admin task delete failed: {e}"))?;
+        os::set_autostart(wants_run_key(new, task_allowed))
+            .map_err(|e| format!("autostart toggle failed: {e}"))?;
     }
 
-    // If the bundled VDD is installed, update its active settings file
-    // immediately. The driver reads this on its next enable cycle, so a
-    // saved resolution takes effect on the next tablet reconnect.
+    // The bundled VDD reads its settings file on its next enable, so a
+    // saved resolution takes effect on the next tablet connection.
     if matches!(penflow_server::VddController::detect(), Ok(Some(_))) {
-        settings::write_installed_vdd_settings(&new)
+        settings::write_installed_vdd_settings(new)
             .map_err(|e| format!("VDD settings write failed: {e}"))?;
     }
     Ok(())
@@ -174,8 +181,10 @@ fn is_elevated() -> bool {
 /// detectable by SetupAPI. The GUI uses this to decide whether to show
 /// the "Install VDD" banner.
 #[tauri::command]
-fn is_vdd_installed() -> bool {
-    matches!(penflow_server::VddController::detect(), Ok(Some(_)))
+async fn is_vdd_installed() -> bool {
+    tokio::task::spawn_blocking(|| matches!(penflow_server::VddController::detect(), Ok(Some(_))))
+        .await
+        .unwrap_or(false)
 }
 
 /// Whether the X9VoiD/vmulti-bin virtual HID digitizer is currently
@@ -185,20 +194,15 @@ fn is_vdd_installed() -> bool {
 /// "Reinstall" button when that action failed (rare — typically only
 /// if devcon errored or the user blocked UAC).
 #[tauri::command]
-fn is_vmulti_installed() -> bool {
-    #[cfg(windows)]
-    {
-        penflow_core::inject::vmulti::VMultiPen::open().is_ok()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+async fn is_vmulti_installed() -> bool {
+    tokio::task::spawn_blocking(|| penflow_core::inject::vmulti::VMultiPen::open().is_ok())
+        .await
+        .unwrap_or(false)
 }
 
-/// Manually (re-)install the bundled VMulti driver via the elevated
-/// `devcon install vmulti.inf pentablet\hid`. Triggers one UAC prompt.
-/// Returns Ok(()) iff devcon exits 0.
+/// Manually (re-)install the bundled VMulti driver with an elevated
+/// devcon: `install` when there is no device node, `update` when there
+/// is one. Triggers one UAC prompt. Ok(()) iff devcon exits 0.
 #[tauri::command]
 async fn install_vmulti(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
@@ -215,17 +219,27 @@ async fn install_vmulti(app: tauri::AppHandle) -> Result<(), String> {
             inf.display()
         ));
     }
-    let inf_arg = format!(r#""{}""#, inf.display());
-    let params = format!(r"install {inf_arg} pentablet\hid");
-    let devcon_clone = devcon.clone();
-    let code = tokio::task::spawn_blocking(move || os::run_elevated_wait(&devcon_clone, &params))
-        .await
-        .map_err(|e| format!("join error: {e}"))?
-        .map_err(|e| format!("run_elevated_wait: {e}"))?;
-    if code != 0 {
-        return Err(format!("devcon install exited {code}"));
+    let code = tokio::task::spawn_blocking(move || {
+        // `install` always creates a new device node, so with one already
+        // there (driver broken or stopped) it would add a second pen.
+        // `update` reinstalls the driver on the existing node instead.
+        let verb = match os::vmulti_node_exists(&devcon) {
+            Ok(true) => "update",
+            Ok(false) => "install",
+            Err(e) => return Err(format!("devcon find: {e}")),
+        };
+        let params = format!(r#"{verb} "{}" pentablet\hid"#, inf.display());
+        eprintln!("[gui] VMulti: devcon {params}");
+        os::run_elevated_wait(&devcon, &params)
+            .map(|code| (verb, code))
+            .map_err(|e| format!("run_elevated_wait: {e}"))
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))??;
+    match code {
+        (_, 0) => Ok(()),
+        (verb, code) => Err(format!("devcon {verb} exited {code}")),
     }
-    Ok(())
 }
 
 /// Install the bundled VDD driver via the elevated pnputil helper.

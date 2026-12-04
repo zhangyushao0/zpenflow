@@ -1,7 +1,8 @@
 //! Penflow capture + encode + inject engine.
 //!
-//! See `docs/design.md` §6 for the architecture and `docs/HANDOFF.md` §3.3 /
-//! §4.4b / §4.5 for the gate-2 findings that shape the Windows hot-path.
+//! See `ARCHITECTURE.md` and `docs/redesign-0.3.md` §3–4 for routes and the
+//! media worker; `docs/history/HANDOFF.md` §3.3 / §4.4b / §4.5 has the
+//! hardware findings that shaped the Windows hot path.
 //!
 //! Top-level surface: [`Engine`] / [`EngineBuilder`] for capture+encode,
 //! [`inject`] for pen/touch injection. The penflow-server crate owns the
@@ -31,6 +32,8 @@ pub mod sdr_white_level;
 pub mod sysinfo;
 #[cfg(windows)]
 pub mod tonemap_blit;
+#[cfg(windows)]
+pub mod win;
 #[cfg(windows)]
 pub mod worker;
 

@@ -24,10 +24,6 @@ use penflow_protocol::PenEvent;
 /// How long a `leave` waits for a touch-down before it is passed on.
 pub const LEAVE_GRACE: Duration = Duration::from_millis(50);
 
-const PHASE_DOWN: u8 = 1;
-const PHASE_MOVE: u8 = 2;
-const PHASE_LEAVE: u8 = 4;
-
 /// See the module docs.
 #[derive(Debug, Default)]
 pub struct LeaveFilter {
@@ -45,13 +41,13 @@ impl LeaveFilter {
     pub fn push(&mut self, ev: PenEvent, now: Instant) -> Vec<PenEvent> {
         let mut out = Vec::with_capacity(2);
         if let Some((leave, _)) = self.pending.take() {
-            let touches_down = matches!(ev.phase, PHASE_DOWN | PHASE_MOVE);
+            let touches_down = ev.in_contact();
             let within = ev.ts_ns.saturating_sub(leave.ts_ns) <= LEAVE_GRACE.as_nanos() as i64;
             if !(touches_down && within) {
                 out.push(leave);
             }
         }
-        if ev.phase == PHASE_LEAVE {
+        if ev.phase == PenEvent::LEAVE {
             self.pending = Some((ev, now));
         } else {
             out.push(ev);

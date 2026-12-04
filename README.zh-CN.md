@@ -170,12 +170,13 @@ zpenflow/
 └── docs/                        设计与研究笔记
 ```
 
-详见 [`ARCHITECTURE.md`](ARCHITECTURE.md)（crate 边界与 `Transport` / `EncoderBackend` trait），以及 [`docs/design.md`](docs/design.md)（完整架构论证）。
+详见 [`ARCHITECTURE.md`](ARCHITECTURE.md)（crate 边界与 `Transport` / `EncoderBackend` trait），以及 [`docs/redesign-0.3.md`](docs/redesign-0.3.md)（完整架构论证）。
 
 ## 文档
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — 工作空间与 crate 地图、公开 trait。
-- [`docs/design.md`](docs/design.md) — 权威设计文档（抓屏管线、协议、错误分类）。
+- [`docs/redesign-0.3.md`](docs/redesign-0.3.md) — 0.3 设计：采集路径、媒体子进程、会话可靠性、延迟、输入。
+- [`docs/history/`](docs/history/) — 最初的设计文档与开发笔记。
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 开发环境、lint / test 命令、分支规则。
 
 ## 致谢与参考
@@ -188,7 +189,7 @@ Penflow 在 *PC → Wacom Movink Pad + Windows Ink* 这一具体生态位上确�
 - [**OpenTabletDriver**](https://github.com/OpenTabletDriver/OpenTabletDriver) — 笔输入数据模型、绑定语义。
 - [**Virtual Display Driver**](https://github.com/VirtualDrivers/Virtual-Display-Driver) — 用于扩展（非镜像）桌面模式的 MttVDD。
 
-每一个的具体借鉴见 [`docs/design.md`](docs/design.md) §3。
+每一个的具体借鉴见 [`docs/history/design.md`](docs/history/design.md) §3。
 
 ## 贡献
 
