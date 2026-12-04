@@ -1,15 +1,14 @@
 //! Frame capture.
 //!
 //! Two Windows backends behind [`Capturer`]:
-//! - `dxgi`: DXGI desktop duplication (DDA). The default: lowest latency,
-//!   cursor reported separately.
-//! - `wgc`: Windows.Graphics.Capture. The fallback when duplication keeps
-//!   losing access without delivering frames (e.g. in a Hyper-V VM with a
-//!   GPU partition), or can't be started at all (DXGI_ERROR_UNSUPPORTED on
-//!   a laptop with two GPUs when Penflow runs on the dedicated one). Once
-//!   that happened, later sessions in the same process start with WGC.
+//! - `dxgi`: DXGI desktop duplication (DDA). Lowest latency, cursor
+//!   reported separately.
+//! - `wgc`: Windows.Graphics.Capture.
 //!
-//! `PENFLOW_CAPTURE=wgc` or `=dda` forces one backend (for testing).
+//! Which one, on which GPU, is the route's choice (`crate::route`). While
+//! streaming, a duplication that keeps losing access without delivering
+//! frames (e.g. in a Hyper-V VM with a GPU partition) is replaced by WGC on
+//! the same GPU, and the route is demoted for that display setup.
 //!
 //! While the PC is locked or a UAC prompt is up, the user's desktop is not
 //! on screen; [`Capturer::user_desktop_shown`] reports that so the
@@ -28,7 +27,6 @@ pub use self::windows_capture::*;
 
 #[cfg(windows)]
 mod windows_capture {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -39,58 +37,7 @@ mod windows_capture {
     use crate::d3d11::D3d11Context;
     use crate::error::{EngineError, EngineResult};
     use crate::monitors::MonitorInfo;
-
-    /// Set once desktop duplication was found not to work in this process.
-    static PREFER_WGC: AtomicBool = AtomicBool::new(false);
-    /// Set once desktop duplication was refused with DXGI_ERROR_UNSUPPORTED.
-    static DUPLICATION_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
-    /// Set once WGC failed to start, so we don't retry it every frame.
-    static WGC_FAILED: AtomicBool = AtomicBool::new(false);
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Forced {
-        Dda,
-        Wgc,
-    }
-
-    /// A device on the integrated GPU of a two-GPU laptop, when `ctx` is on
-    /// the dedicated one: the first hardware adapter with less dedicated
-    /// video memory than `ctx`'s. (`EnumAdapterByGpuPreference(MINIMUM_POWER)`
-    /// doesn't help: with Penflow set to "high performance" in Windows'
-    /// graphics settings it returns the dedicated GPU too.)
-    fn integrated_gpu(ctx: &D3d11Context) -> EngineResult<Option<D3d11Context>> {
-        use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, DXGI_ERROR_NOT_FOUND};
-        let own = unsafe { ctx.adapter.GetDesc1()? }.DedicatedVideoMemory;
-        let factory = crate::d3d11::create_dxgi_factory()?;
-        let mut i = 0;
-        loop {
-            let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(i) } {
-                Ok(a) => a,
-                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Ok(None),
-                Err(e) => return Err(e.into()),
-            };
-            i += 1;
-            let desc = unsafe { adapter.GetDesc1()? };
-            let luid =
-                ((desc.AdapterLuid.HighPart as i64) << 32) | (desc.AdapterLuid.LowPart as i64);
-            // DXGI_ADAPTER_FLAG_SOFTWARE = 2.
-            if luid != ctx.adapter_luid && desc.Flags & 2 == 0 && desc.DedicatedVideoMemory < own {
-                return D3d11Context::create_on_adapter(adapter).map(Some);
-            }
-        }
-    }
-
-    fn forced() -> Option<Forced> {
-        match std::env::var("PENFLOW_CAPTURE")
-            .ok()?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "wgc" => Some(Forced::Wgc),
-            "dda" | "dxgi" => Some(Forced::Dda),
-            _ => None,
-        }
-    }
+    use crate::route::{self, CaptureMethod};
 
     enum Backend {
         Dxgi(DxgiCapturer),
@@ -111,6 +58,11 @@ mod windows_capture {
         /// it doesn't count as "duplication doesn't work here" until
         /// [`SECURE_DESKTOP_SETTLE`] later.
         desktop_back_at: Option<Instant>,
+        /// The display setup the route was chosen for (`Facts::setup_key`),
+        /// to demote duplication there if it has to be replaced.
+        setup_key: String,
+        /// Replacing a failing duplication with WGC was tried and failed.
+        wgc_switch_failed: bool,
     }
 
     /// How often [`Capturer::user_desktop_shown`] asks Windows.
@@ -212,91 +164,34 @@ mod windows_capture {
     }
 
     impl Capturer {
-        /// Desktop duplication, unless it was already found not to work in
-        /// this process (or `PENFLOW_CAPTURE` says otherwise).
-        ///
-        /// The capturer may end up on a different GPU than `ctx` (see
-        /// [`Self::d3d11`]); the rest of the pipeline must use its device.
-        pub fn new(ctx: &D3d11Context, monitor: MonitorInfo) -> EngineResult<Self> {
-            let want_wgc = match forced() {
-                Some(f) => f == Forced::Wgc,
-                None => PREFER_WGC.load(Ordering::Acquire),
+        /// Capture `monitor` with `method` on `ctx`'s GPU. Desktop
+        /// duplication needs the adapter DXGI lists the monitor under.
+        /// `setup_key` is `route::Facts::setup_key` of the monitor.
+        pub fn open(
+            ctx: &D3d11Context,
+            monitor: MonitorInfo,
+            method: CaptureMethod,
+            setup_key: String,
+        ) -> EngineResult<Self> {
+            let backend = match method {
+                CaptureMethod::Dda => Backend::Dxgi(DxgiCapturer::new(ctx.clone(), monitor)?),
+                CaptureMethod::Wgc => Backend::Wgc(WgcCapturer::new(ctx, monitor)?),
             };
-            if want_wgc {
-                match Self::start_wgc(ctx, &monitor) {
-                    Ok(c) => return Ok(c),
-                    Err(e) => {
-                        eprintln!("[capture] Windows.Graphics.Capture failed ({e}); using desktop duplication");
-                        WGC_FAILED.store(true, Ordering::Release);
-                    }
-                }
-            }
-            let dda_err = match DxgiCapturer::new(ctx.clone(), monitor.clone()) {
-                Ok(d) => return Ok(Self::with(Backend::Dxgi(d))),
-                Err(e) => e,
-            };
-            // Without duplication there is nothing else to try, so WGC gets
-            // another chance with every new capturer even if it failed
-            // before (the session retries every second; a failed
-            // CreateForMonitor is quick).
-            if !super::dxgi::is_unsupported_here(&dda_err) || forced() == Some(Forced::Dda) {
-                return Err(dda_err);
-            }
-            eprintln!(
-                "[capture] desktop duplication of {} is not supported for this process ({dda_err}); \
-                 on a laptop with two GPUs this happens when Penflow runs on the dedicated GPU. \
-                 Using Windows.Graphics.Capture",
-                monitor.device_name
-            );
-            DUPLICATION_UNSUPPORTED.store(true, Ordering::Release);
-            match Self::start_wgc(ctx, &monitor) {
-                Ok(c) => {
-                    PREFER_WGC.store(true, Ordering::Release);
-                    Ok(c)
-                }
-                Err(e) => {
-                    eprintln!("[capture] Windows.Graphics.Capture failed too ({e})");
-                    WGC_FAILED.store(true, Ordering::Release);
-                    Err(EngineError::CaptureUnavailable {
-                        duplication: Box::new(dda_err),
-                        wgc: Box::new(e),
-                    })
-                }
-            }
+            Ok(Self {
+                backend,
+                desktop: None,
+                restart_wgc: false,
+                desktop_back_at: None,
+                setup_key,
+                wgc_switch_failed: false,
+            })
         }
 
-        /// WGC. When duplication was refused because this process runs on
-        /// the dedicated GPU of a two-GPU laptop, the screen is driven by
-        /// the integrated GPU: capturing (and so encoding) there avoids a
-        /// copy across GPUs for every frame. Measured on an Iris Xe + RTX
-        /// 2050 laptop: 13 ms from screen to captured frame with a device
-        /// on the integrated GPU, 19 ms on the dedicated one (duplication
-        /// on the integrated GPU, the normal case there: 12 ms).
-        fn start_wgc(ctx: &D3d11Context, monitor: &MonitorInfo) -> EngineResult<Self> {
-            if DUPLICATION_UNSUPPORTED.load(Ordering::Acquire) {
-                match integrated_gpu(ctx) {
-                    Ok(Some(igpu)) => match WgcCapturer::new(&igpu, monitor.clone()) {
-                        Ok(w) => {
-                            eprintln!(
-                                "[capture] capturing and encoding on {} (the GPU driving the screen) \
-                                 instead of {}",
-                                igpu.adapter_name, ctx.adapter_name
-                            );
-                            return Ok(Self::with(Backend::Wgc(w)));
-                        }
-                        Err(e) => eprintln!(
-                            "[capture] Windows.Graphics.Capture on {} failed ({e}); trying {}",
-                            igpu.adapter_name, ctx.adapter_name
-                        ),
-                    },
-                    Ok(None) => {}
-                    Err(e) => eprintln!("[capture] no device on the integrated GPU ({e})"),
-                }
-            }
-            Ok(Self::with(Backend::Wgc(WgcCapturer::new(
-                ctx,
-                monitor.clone(),
-            )?)))
+        /// Desktop duplication on `ctx` (or what `PENFLOW_CAPTURE` says),
+        /// for tests and probes that don't go through a route.
+        pub fn new(ctx: &D3d11Context, monitor: MonitorInfo) -> EngineResult<Self> {
+            let method = route::forced_method().unwrap_or(CaptureMethod::Dda);
+            Self::open(ctx, monitor, method, String::new())
         }
 
         /// The D3D11 device the frames are on. Convert and encode with it.
@@ -304,15 +199,6 @@ mod windows_capture {
             match &self.backend {
                 Backend::Dxgi(d) => d.d3d11(),
                 Backend::Wgc(w) => w.d3d11(),
-            }
-        }
-
-        fn with(backend: Backend) -> Self {
-            Self {
-                backend,
-                desktop: None,
-                restart_wgc: false,
-                desktop_back_at: None,
             }
         }
 
@@ -392,7 +278,8 @@ mod windows_capture {
         /// When desktop duplication keeps losing access, switches to WGC.
         /// If WGC frames have a different size or orientation (a rotated
         /// display), the stream can't continue with them: this fails with
-        /// `DisplayChanged` and the next session starts with WGC.
+        /// `DisplayChanged`, and the next session starts with WGC because
+        /// the route was demoted.
         pub fn acquire_frame(&mut self, timeout: Duration) -> EngineResult<Option<Frame<'_>>> {
             if matches!(self.desktop, Some((false, _))) {
                 // Locked or a UAC prompt: the pipeline streams black, and
@@ -402,12 +289,13 @@ mod windows_capture {
                 return Ok(None);
             }
             let switch = matches!(&self.backend, Backend::Dxgi(d) if d.keeps_losing_access())
+                && !self.wgc_switch_failed
                 && self.losses_mean_broken()
-                && forced() != Some(Forced::Dda)
-                && !WGC_FAILED.load(Ordering::Acquire);
+                && route::forced_method() != Some(CaptureMethod::Dda);
             if switch {
-                if let Some(w) = self.switch_to_wgc()? {
-                    self.backend = Backend::Wgc(w);
+                match self.switch_to_wgc()? {
+                    Some(w) => self.backend = Backend::Wgc(w),
+                    None => self.wgc_switch_failed = true,
                 }
             }
             if std::mem::take(&mut self.restart_wgc) {
@@ -454,11 +342,10 @@ mod windows_capture {
                 Ok(w) => w,
                 Err(e) => {
                     eprintln!("[capture] Windows.Graphics.Capture failed ({e}); staying with desktop duplication");
-                    WGC_FAILED.store(true, Ordering::Release);
                     return Ok(None);
                 }
             };
-            PREFER_WGC.store(true, Ordering::Release);
+            route::demote(&self.setup_key, CaptureMethod::Dda, d.d3d11().adapter_luid);
             let mode = d.mode();
             if wgc.output_size() != (mode.width, mode.height) || mode.rotation != 1 {
                 return Err(EngineError::DisplayChanged(format!(

@@ -38,10 +38,11 @@ use penflow_core::Engine;
 use penflow_protocol::{
     encode_frame, extract_h264_nals, extract_hevc_nals, read_frame, write_frame, ClientConfig,
     HelloAndroid, HelloPc, PenEvent, Telemetry, TimeSyncReq, TimeSyncResp, TouchEvent, VideoFrame,
-    CLIENT_CFG_FLAG_HUD, CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CODEC_H264,
-    CODEC_HEVC, FRAME_FLAG_EXTENDED, FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG,
-    MSG_HELLO_ANDROID, MSG_HELLO_PC, MSG_PC_GOODBYE, MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY,
-    MSG_TIME_SYNC_REQ, MSG_TIME_SYNC_RESP, MSG_TOUCH_EVENT, MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
+    CLIENT_CFG_FLAG_HUD, CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CODEC_CAPS_H264,
+    CODEC_CAPS_HEVC, CODEC_H264, CODEC_HEVC, FRAME_FLAG_EXTENDED, FRAME_FLAG_KEYFRAME,
+    MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG, MSG_HELLO_ANDROID, MSG_HELLO_PC, MSG_PC_GOODBYE,
+    MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY, MSG_TIME_SYNC_REQ, MSG_TIME_SYNC_RESP,
+    MSG_TOUCH_EVENT, MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
 };
 use penflow_transport::{Transport, TransportStream};
 
@@ -500,44 +501,6 @@ impl Session {
                 }
             }
 
-            // Cross-adapter check: NVIDIA exposes the RTX 5070 as multiple
-            // logical DXGI adapters (one with desktop outputs + NVENC,
-            // one or two more for compute/encode-only). When VDD enables
-            // its IDDCx output can land on any of those — and if it lands
-            // on a non-NVENC sibling, the NVIDIA HEVC Encoder MFT rejects
-            // textures from that device with HRESULT 0xC00D6D76 ("D3D
-            // device does not support this input type"). Surface this up
-            // front rather than letting submit_frame fail mysteriously.
-            let factory = penflow_core::d3d11::create_dxgi_factory()?;
-            let high_perf: windows::Win32::Graphics::Dxgi::IDXGIAdapter1 = unsafe {
-                factory
-                    .EnumAdapterByGpuPreference(
-                        0,
-                        windows::Win32::Graphics::Dxgi::DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                    )
-                    .map_err(|e| std::io::Error::other(format!("{e:?}")))?
-            };
-            let hp_desc = unsafe {
-                high_perf
-                    .GetDesc1()
-                    .map_err(|e| std::io::Error::other(format!("{e:?}")))?
-            };
-            let hp_luid = ((hp_desc.AdapterLuid.HighPart as i64) << 32)
-                | (hp_desc.AdapterLuid.LowPart as i64);
-            eprintln!(
-                "[session] high-perf adapter LUID 0x{:016x} (where NVENC lives)",
-                hp_luid
-            );
-            if hp_luid != virt.adapter_luid {
-                eprintln!(
-                    "[session] WARNING: VDD output is on a different DXGI adapter than the\n\
-                     [session]          high-performance NVENC adapter. The NVIDIA HEVC encoder\n\
-                     [session]          MFT will reject the input texture (HRESULT 0xC00D6D76).\n\
-                     [session]          This is design.md §6.1's known cross-adapter case —\n\
-                     [session]          v1.0 doesn't yet have a shared-texture path."
-                );
-            }
-
             // SetDisplayConfig(EXTEND) returns synchronously, but DXGI can
             // take a short moment to settle the new desktop output. The
             // engine re-enumerates below; this small pause avoids racing that
@@ -560,12 +523,13 @@ impl Session {
         //    multi-second e2e (the gap between session_start and pipeline
         //    init is the VDD enable + settle + engine bring-up time, ~2 s
         //    on a cold start).
+        let codecs = codec_order(self.cfg.codec, android.codec_caps);
         let engine_detail = format!(
             "{}x{}@{} {:?} {} Mbps on {} \"{}\" (adapter \"{}\", vendor 0x{:04X})",
             capture_monitor.width,
             capture_monitor.height,
             self.cfg.fps,
-            self.cfg.codec,
+            codecs,
             self.cfg.bitrate_bps / 1_000_000,
             capture_monitor.device_name,
             if capture_monitor.looks_virtual {
@@ -577,7 +541,7 @@ impl Session {
             capture_monitor.adapter_vendor_id,
         );
         let engine = Engine::builder(capture_monitor)
-            .codec(self.cfg.codec)
+            .codecs(codecs)
             .bitrate_bps(self.cfg.bitrate_bps)
             .fps(self.cfg.fps)
             .pts_epoch(session_start)
@@ -628,7 +592,7 @@ impl Session {
         // Codec-specific parameter-set extraction:
         //   H.264 csd-0 = SPS (NAL 7) + PPS (NAL 8)
         //   HEVC  csd-0 = VPS (NAL 32) + SPS (NAL 33) + PPS (NAL 34)
-        let (csd0, codec_wire_id) = match self.cfg.codec {
+        let (csd0, codec_wire_id) = match engine.codec() {
             Codec::H264 => (extract_h264_nals(&first_pkt.bytes, &[7, 8]), CODEC_H264),
             Codec::Hevc => (
                 extract_hevc_nals(&first_pkt.bytes, &[32, 33, 34]),
@@ -1043,6 +1007,27 @@ impl Session {
     }
 }
 
+/// Codecs to try, best first: the configured one, then the other if the
+/// tablet decodes it. A tablet that decodes only the other codec gets only
+/// that one; caps of 0 (unknown) keep the configured codec.
+fn codec_order(preferred: Codec, caps: u8) -> Vec<Codec> {
+    let bit = |c: Codec| match c {
+        Codec::H264 => CODEC_CAPS_H264,
+        Codec::Hevc => CODEC_CAPS_HEVC,
+    };
+    let other = match preferred {
+        Codec::Hevc => Codec::H264,
+        Codec::H264 => Codec::Hevc,
+    };
+    let decodes = |c: Codec| caps & bit(c) != 0;
+    match (caps == 0, decodes(preferred), decodes(other)) {
+        (true, ..) => vec![preferred],
+        (false, false, true) => vec![other],
+        (false, _, true) => vec![preferred, other],
+        _ => vec![preferred],
+    }
+}
+
 async fn wait_for_keyframe(
     queue: &Arc<penflow_core::packet_queue::PacketQueue<EncodedPacket>>,
     timeout: Duration,
@@ -1450,6 +1435,17 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codecs_follow_what_the_tablet_decodes() {
+        use super::codec_order;
+        use penflow_core::encoder::Codec::{Hevc, H264};
+        assert_eq!(codec_order(Hevc, 0b11), [Hevc, H264]);
+        assert_eq!(codec_order(H264, 0b11), [H264, Hevc]);
+        assert_eq!(codec_order(Hevc, 0b01), [H264]);
+        assert_eq!(codec_order(Hevc, 0b10), [Hevc]);
+        assert_eq!(codec_order(Hevc, 0), [Hevc]);
+    }
+
     use super::*;
 
     /// A closed packet queue (engine stopped or died) must end the video

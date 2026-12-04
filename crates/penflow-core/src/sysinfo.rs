@@ -3,7 +3,6 @@
 //! second round trip for `winver`).
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, DXGI_ERROR_NOT_FOUND};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
@@ -68,31 +67,10 @@ pub fn windows_version() -> String {
 /// The hardware GPUs in DXGI order. The first is the one this process runs
 /// on, which matters on laptops with two GPUs.
 pub fn gpus() -> Vec<String> {
-    let Ok(factory) = crate::d3d11::create_dxgi_factory() else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = Vec::new();
-    for i in 0.. {
-        let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(i) } {
-            Ok(a) => a,
-            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-            Err(_) => break,
-        };
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-            continue;
-        };
-        // DXGI_ADAPTER_FLAG_SOFTWARE = 2.
-        if desc.Flags & 2 != 0 {
-            continue;
-        }
-        let n = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
-        let name = String::from_utf16_lossy(&desc.Description[..n]);
-        // A GPU can be listed more than once (e.g. with a GPU partition).
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+    crate::d3d11::create_dxgi_factory()
+        .and_then(|f| crate::route::hardware_gpus(&f))
+        .map(|g| g.into_iter().map(|g| g.name).collect())
+        .unwrap_or_default()
 }
 
 /// `Windows 10 22H2 (build 19045.3570); GPUs: NVIDIA GeForce GTX 960M

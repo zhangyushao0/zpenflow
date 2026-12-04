@@ -133,6 +133,8 @@ pub struct Pipeline {
     stop: Arc<AtomicBool>,
     idr_request: Arc<AtomicBool>,
     keepalive_uses: Arc<AtomicU64>,
+    /// Packets encoded so far.
+    packets: Arc<AtomicU64>,
     /// Why the capture/encode thread stopped on its own (it never stops on
     /// its own unless something failed). Set before the queue is closed.
     failure: Arc<std::sync::Mutex<Option<String>>>,
@@ -153,6 +155,7 @@ impl Pipeline {
         let stop = Arc::new(AtomicBool::new(false));
         let idr_request = Arc::new(AtomicBool::new(false));
         let keepalive_uses = Arc::new(AtomicU64::new(0));
+        let packets = Arc::new(AtomicU64::new(0));
 
         let keepalive = create_bgra_keepalive_texture(&ctx.device, cfg.width, cfg.height)?;
         // D3D11 does NOT guarantee zero-init for USAGE_DEFAULT textures. If
@@ -220,6 +223,7 @@ impl Pipeline {
         let s = Arc::clone(&stop);
         let idr = Arc::clone(&idr_request);
         let ka = Arc::clone(&keepalive_uses);
+        let pk = Arc::clone(&packets);
         let failure = Arc::new(std::sync::Mutex::new(None));
         let fail = Arc::clone(&failure);
         let handle = thread::Builder::new()
@@ -251,6 +255,7 @@ impl Pipeline {
                     stop: s,
                     idr_request: idr,
                     keepalive_uses: ka,
+                    packets: pk,
                     cfg,
                     has_real_frame: false,
                     start_instant: pts_epoch,
@@ -276,9 +281,33 @@ impl Pipeline {
             stop,
             idr_request,
             keepalive_uses,
+            packets,
             failure,
             handle: Some(handle),
         })
+    }
+
+    /// Wait until the first packet is encoded: the proof that this
+    /// capture method, GPU and encoder work together.
+    pub fn wait_first_packet(&self, timeout: Duration) -> EngineResult<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.packets.load(Ordering::Acquire) > 0 {
+                return Ok(());
+            }
+            if let Some(why) = self.failure() {
+                return Err(EngineError::PipelineStopped(why));
+            }
+            if self.handle.as_ref().map_or(true, |h| h.is_finished()) {
+                return Err(EngineError::PipelineStopped(
+                    "the capture/encode thread ended".into(),
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(EngineError::NoFirstPacket(timeout));
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     pub fn packet_queue(&self) -> Arc<PacketQueue<EncodedPacket>> {
@@ -351,6 +380,7 @@ struct LoopState {
     stop: Arc<AtomicBool>,
     idr_request: Arc<AtomicBool>,
     keepalive_uses: Arc<AtomicU64>,
+    packets: Arc<AtomicU64>,
     cfg: PipelineConfig,
     has_real_frame: bool,
     start_instant: Instant,
@@ -578,6 +608,7 @@ impl LoopState {
                         );
                     }
                     self.queue.push(pkt);
+                    self.packets.fetch_add(1, Ordering::Release);
                 }
                 Ok(None) => break,
                 Err(e) => {
