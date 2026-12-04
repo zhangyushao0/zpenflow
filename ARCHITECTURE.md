@@ -1,6 +1,6 @@
 # Architecture
 
-This is the short tour. The authoritative design is [`docs/design.md`](docs/design.md).
+This is the short tour. The authoritative design is [`docs/design.md`](docs/design.md); the 0.3 redesign of media routes, session reliability and latency is in [`docs/redesign-0.3.md`](docs/redesign-0.3.md).
 
 ## Workspace layout
 
