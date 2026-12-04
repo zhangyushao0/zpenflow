@@ -177,15 +177,16 @@ fn cmd_replay(a: &Args, prof: penflow_core::inject::binding::PenButtonProfile) -
     let [path] = a.positional.as_slice() else {
         usage()
     };
-    let t = match trace::load(path.as_ref()) {
+    let mut t = match trace::load(path.as_ref()) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");
             return 1;
         }
     };
-    let release_on_leave = a.client_version >= penflow_protocol::CLIENT_PROTOCOL_REAL_LEAVE;
-    let r = match replay::replay_offline_as(&t, prof, backend(a), a.no_touch, release_on_leave) {
+    // Old traces don't say which client recorded them.
+    t.header.client_protocol.get_or_insert(a.client_version);
+    let r = match replay::replay_offline(&t, prof, backend(a), a.no_touch) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");

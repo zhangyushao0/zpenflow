@@ -97,6 +97,11 @@ impl Outbound {
         self.video.send(framed).await.is_ok()
     }
 
+    /// [`Self::video`] for a blocking thread (the frame pump).
+    pub fn video_blocking(&self, framed: Vec<u8>) -> bool {
+        self.video.blocking_send(framed).is_ok()
+    }
+
     /// Resolves when the writer has ended.
     pub async fn closed(&self) {
         let mut rx = self.closed.clone();

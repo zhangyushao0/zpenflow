@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -33,8 +33,8 @@ use penflow_core::inject::{PenSample, TouchPoint, TouchState};
 use penflow_core::monitors::MonitorInfo;
 use penflow_core::Engine;
 use penflow_protocol::{
-    encode_frame, extract_h264_nals, extract_hevc_nals, read_frame, ClientConfig, HelloAndroid,
-    HelloPc, PenEvent, Telemetry, TimeSyncReq, TouchEvent, VideoFrame, CLIENT_CFG_FLAG_HUD,
+    extract_h264_nals, extract_hevc_nals, read_frame, ClientConfig, HelloAndroid, HelloPc,
+    PenEvent, Telemetry, TimeSyncReq, TouchEvent, VideoFrame, CLIENT_CFG_FLAG_HUD,
     CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CLIENT_PROTOCOL_STREAM_RESTART,
     CODEC_CAPS_H264, CODEC_CAPS_HEVC, CODEC_H264, CODEC_HEVC, FRAME_FLAG_EXTENDED,
     FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG, MSG_HELLO_ANDROID, MSG_HELLO_PC,
@@ -398,6 +398,7 @@ impl Session {
             tablet: (android.display_width, android.display_height),
             target,
             vscreen,
+            client_protocol: Some(android.protocol_version),
         };
         match TraceWriter::create(path, header) {
             Ok(w) => {
@@ -866,6 +867,7 @@ impl Session {
                         idr_tx.clone(),
                         link.session_start,
                         self.cfg.disable_touch,
+                        android.protocol_version,
                     )));
                 }
                 (None, None) => unreachable!("the reader is taken with the first stream"),
@@ -873,15 +875,21 @@ impl Session {
 
             // This stream's pumps.
             let stop = Arc::new(tokio::sync::Notify::new());
-            let mut frame_pump = tokio::spawn(frame_pump(
-                queue.clone(),
-                out.clone(),
-                stats.clone(),
-                stop.clone(),
-                idr_tx.clone(),
-                self.cfg.motion_idr_threshold_bytes,
-                self.cfg.motion_idr_min_interval,
-            ));
+            let stop_frames = Arc::new(AtomicBool::new(false));
+            let mut frame_pump = tokio::task::spawn_blocking({
+                let (queue, out, stats, stop, idr_tx) = (
+                    queue.clone(),
+                    out.clone(),
+                    stats.clone(),
+                    stop_frames.clone(),
+                    idr_tx.clone(),
+                );
+                let motion = (
+                    self.cfg.motion_idr_threshold_bytes,
+                    self.cfg.motion_idr_min_interval,
+                );
+                move || frame_pump(queue, out, stats, stop, idr_tx, motion.0, motion.1)
+            });
             let mut telemetry_pump = tokio::spawn(telemetry_pump(
                 out.clone(),
                 stats.clone(),
@@ -918,10 +926,13 @@ impl Session {
                 }
             };
             stop.notify_waiters();
+            stop_frames.store(true, Ordering::Release);
             for pump in [&mut frame_pump, &mut telemetry_pump] {
                 if pump.is_finished() {
                     continue;
                 }
+                // (A blocking frame pump can't be aborted; it sees the flag
+                // within one pop timeout and is left to end on its own.)
                 if tokio::time::timeout(Duration::from_millis(500), &mut *pump)
                     .await
                     .is_err()
@@ -1077,6 +1088,7 @@ impl Session {
             idr_tx,
             link.session_start,
             self.cfg.disable_touch,
+            android.protocol_version,
         );
         tokio::select! {
             r = read => r,
@@ -1195,11 +1207,15 @@ async fn wait_for_keyframe(
     Err(SessionError::NoKeyframe(timeout))
 }
 
-async fn frame_pump(
+/// Moves packets from the engine's queue to the writer. Runs on its own
+/// blocking thread for the whole stream (the queue blocks), and ends when
+/// the queue closes (the engine stopped), the writer ends, or `stop` is set.
+#[allow(clippy::too_many_arguments)]
+fn frame_pump(
     queue: Arc<penflow_core::packet_queue::PacketQueue<EncodedPacket>>,
     out: Outbound,
     stats: Arc<Stats>,
-    stop: Arc<tokio::sync::Notify>,
+    stop: Arc<AtomicBool>,
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
     motion_idr_threshold_bytes: Option<usize>,
     motion_idr_min_interval: Duration,
@@ -1211,88 +1227,78 @@ async fn frame_pump(
     // tablet holds the last good frame) and ask for an IDR right away.
     let mut resync_since: Option<Instant> = None;
     let mut last_resync_idr = Instant::now();
-    loop {
-        let q = queue.clone();
-        let pop =
-            tokio::task::spawn_blocking(move || q.pop_timeout_marked(Duration::from_millis(200)));
-        tokio::select! {
-            _ = stop.notified() => return,
-            r = pop => {
-                let (pkt, gap) = match r {
-                    Ok(Some(p)) => p,
-                    // Closed = the producer is gone for good (engine
-                    // stopped or failed); an open, empty queue just means
-                    // no new frame within the timeout.
-                    Ok(None) if queue.stats().closed => return,
-                    Ok(None) => continue,
-                    Err(_) => return,
-                };
-                if pkt.is_keyframe {
-                    if let Some(since) = resync_since.take() {
-                        eprintln!(
-                            "[frame_pump] resynced on a keyframe after {:?}",
-                            since.elapsed()
-                        );
-                    }
-                } else {
-                    if gap && resync_since.is_none() {
-                        eprintln!(
-                            "[frame_pump] frames dropped (consumer too slow); skipping to the next keyframe"
-                        );
-                        resync_since = Some(Instant::now());
-                        last_resync_idr = Instant::now() - RESYNC_IDR_RETRY;
-                    }
-                    if resync_since.is_some() {
-                        // The engine coalesces requests; re-ask now and then
-                        // in case one was swallowed by a pending IDR.
-                        if last_resync_idr.elapsed() >= RESYNC_IDR_RETRY {
-                            let _ = idr_tx.send(());
-                            last_resync_idr = Instant::now();
-                        }
-                        stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
+    while !stop.load(Ordering::Acquire) {
+        let (pkt, gap) = match queue.pop_timeout_marked(Duration::from_millis(200)) {
+            Some(p) => p,
+            // Closed = the producer is gone for good (engine stopped or
+            // failed); an open, empty queue just means no new frame yet.
+            None if queue.stats().closed => return,
+            None => continue,
+        };
+        if pkt.is_keyframe {
+            if let Some(since) = resync_since.take() {
+                eprintln!(
+                    "[frame_pump] resynced on a keyframe after {:?}",
+                    since.elapsed()
+                );
+            }
+        } else {
+            if gap && resync_since.is_none() {
+                eprintln!(
+                    "[frame_pump] frames dropped (consumer too slow); skipping to the next keyframe"
+                );
+                resync_since = Some(Instant::now());
+                last_resync_idr = Instant::now() - RESYNC_IDR_RETRY;
+            }
+            if resync_since.is_some() {
+                // The engine coalesces requests; re-ask now and then in
+                // case one was swallowed by a pending IDR.
+                if last_resync_idr.elapsed() >= RESYNC_IDR_RETRY {
+                    let _ = idr_tx.send(());
+                    last_resync_idr = Instant::now();
                 }
-                let is_keyframe = pkt.is_keyframe;
-                let coded_len = pkt.bytes.len();
-                let encode_us = pkt.encode_us;
-                let mut flags = if is_keyframe { FRAME_FLAG_KEYFRAME } else { 0 };
-                if encode_us.is_some() {
-                    flags |= FRAME_FLAG_EXTENDED;
-                }
-                let vf = VideoFrame {
-                    pts_ns: pkt.pts_ns,
-                    flags,
-                    capture_us: None,
-                    encode_us,
-                    coded: pkt.bytes,
-                };
-                // Waits while the previous frame is still being written;
-                // meanwhile the packet queue drops and we resync above.
-                if !out.video(encode_frame(MSG_VIDEO_FRAME, &vf.encode())).await {
-                    return;
-                }
-                if let Some(threshold) = motion_idr_threshold_bytes {
-                    if !is_keyframe
-                        && coded_len >= threshold
-                        && last_motion_idr.elapsed() >= motion_idr_min_interval
-                    {
-                        eprintln!(
-                            "[frame_pump] large P-frame ({} B >= {} B); requesting recovery IDR",
-                            coded_len, threshold
-                        );
-                        let _ = idr_tx.send(());
-                        last_motion_idr = Instant::now();
-                    }
-                }
-                stats.frames.fetch_add(1, Ordering::Relaxed);
-                if let Some(us) = encode_us {
-                    stats.record_encode_us(us);
-                }
-                let depth = queue.stats().depth as u32;
-                stats.queue_depth.store(depth, Ordering::Relaxed);
+                stats.frames_skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
         }
+        let is_keyframe = pkt.is_keyframe;
+        let coded_len = pkt.bytes.len();
+        let encode_us = pkt.encode_us;
+        let mut flags = if is_keyframe { FRAME_FLAG_KEYFRAME } else { 0 };
+        if encode_us.is_some() {
+            flags |= FRAME_FLAG_EXTENDED;
+        }
+        let vf = VideoFrame {
+            pts_ns: pkt.pts_ns,
+            flags,
+            capture_us: None,
+            encode_us,
+            coded: pkt.bytes,
+        };
+        // Waits while the previous frame is still waiting to be written;
+        // meanwhile the packet queue drops and we resync above.
+        if !out.video_blocking(vf.encode_message()) {
+            return;
+        }
+        if let Some(threshold) = motion_idr_threshold_bytes {
+            if !is_keyframe
+                && coded_len >= threshold
+                && last_motion_idr.elapsed() >= motion_idr_min_interval
+            {
+                eprintln!(
+                    "[frame_pump] large P-frame ({} B >= {} B); requesting recovery IDR",
+                    coded_len, threshold
+                );
+                let _ = idr_tx.send(());
+                last_motion_idr = Instant::now();
+            }
+        }
+        stats.frames.fetch_add(1, Ordering::Relaxed);
+        if let Some(us) = encode_us {
+            stats.record_encode_us(us);
+        }
+        let depth = queue.stats().depth as u32;
+        stats.queue_depth.store(depth, Ordering::Relaxed);
     }
 }
 
@@ -1428,6 +1434,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
     session_start: Instant,
     disable_touch: bool,
+    client_protocol: u8,
 ) -> Result<(), SessionError> {
     // Frames are read on their own task: `read_frame` is not cancel-safe, so
     // it can't sit in a `select!` next to the leave-filter timer.
@@ -1455,8 +1462,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let _reader_guard = AbortOnDrop(reader_task);
 
     let mut leave_filter = LeaveFilter::new();
-    // Test-only switch: reproduce the pre-filter behaviour (A/B runs).
-    let filter_leaves = std::env::var("PENFLOW_DISABLE_LEAVE_FILTER").as_deref() != Ok("1");
+    // Clients from protocol 1 on send only real proximity exits; older
+    // ones also send the HOVER_EXIT before every touch-down, which the
+    // filter holds back. PENFLOW_DISABLE_LEAVE_FILTER=1 turns it off for
+    // A/B runs.
+    let filter_leaves = client_protocol < CLIENT_PROTOCOL_REAL_LEAVE
+        && std::env::var("PENFLOW_DISABLE_LEAVE_FILTER").as_deref() != Ok("1");
     loop {
         // A new stream after an engine restart can move or turn the target.
         let coords = *coords.borrow();
@@ -1588,15 +1599,20 @@ mod tests {
         let queue = penflow_core::packet_queue::PacketQueue::<EncodedPacket>::new(4);
         let (out, _writer) = Outbound::spawn(Box::new(tokio::io::sink()), Instant::now());
         let (idr_tx, _idr_rx) = tokio::sync::mpsc::unbounded_channel();
-        let pump = tokio::spawn(frame_pump(
-            queue.clone(),
-            out,
-            Arc::new(Stats::default()),
-            Arc::new(tokio::sync::Notify::new()),
-            idr_tx,
-            None,
-            Duration::from_millis(250),
-        ));
+        let pump = {
+            let queue = queue.clone();
+            tokio::task::spawn_blocking(move || {
+                frame_pump(
+                    queue,
+                    out,
+                    Arc::new(Stats::default()),
+                    Arc::new(AtomicBool::new(false)),
+                    idr_tx,
+                    None,
+                    Duration::from_millis(250),
+                )
+            })
+        };
         tokio::time::sleep(Duration::from_millis(50)).await;
         queue.close();
         tokio::time::timeout(Duration::from_secs(2), pump)
@@ -1642,15 +1658,20 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(1 << 16);
         let (out, writer) = Outbound::spawn(Box::new(client), Instant::now());
         let (idr_tx, mut idr_rx) = tokio::sync::mpsc::unbounded_channel();
-        let pump = tokio::spawn(frame_pump(
-            queue.clone(),
-            out,
-            Arc::new(Stats::default()),
-            Arc::new(tokio::sync::Notify::new()),
-            idr_tx,
-            None,
-            Duration::from_millis(250),
-        ));
+        let pump = {
+            let queue = queue.clone();
+            tokio::task::spawn_blocking(move || {
+                frame_pump(
+                    queue,
+                    out,
+                    Arc::new(Stats::default()),
+                    Arc::new(AtomicBool::new(false)),
+                    idr_tx,
+                    None,
+                    Duration::from_millis(250),
+                )
+            })
+        };
         tokio::time::timeout(Duration::from_secs(2), idr_rx.recv())
             .await
             .expect("no IDR requested after frames were dropped")

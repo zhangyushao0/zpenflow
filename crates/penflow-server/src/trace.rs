@@ -10,12 +10,14 @@
 //! Format (one JSON object per line):
 //!
 //! ```text
-//! {"penflow_trace":1,"tablet":[1800,2880],"target":[2560,0,2880,1800,0],"vscreen":[0,0,5440,1800]}
+//! {"penflow_trace":1,"tablet":[1800,2880],"target":[2560,0,2880,1800,0],"vscreen":[0,0,5440,1800],"client":2}
 //! {"t_us":1234,"id":130,"hex":"00..."}
 //! ```
 //!
 //! `target` is the monitor the tablet maps onto (`x, y, w, h, rotation_deg`)
-//! and `vscreen` the virtual-screen rect (`x, y, w, h`). `id` is the wire
+//! and `vscreen` the virtual-screen rect (`x, y, w, h`). `client` is the
+//! client's `HELLO_ANDROID.protocol_version`, which decides how pen leaves
+//! are handled (traces from before it was recorded have none). `id` is the wire
 //! message id, `hex` the raw payload.
 
 use std::fs::File;
@@ -32,6 +34,9 @@ pub struct TraceHeader {
     pub target: (i32, i32, u32, u32, u32),
     /// `(x, y, w, h)` of the virtual screen.
     pub vscreen: (i32, i32, u32, u32),
+    /// The client's `HELLO_ANDROID.protocol_version`; `None` in traces
+    /// recorded before it was written.
+    pub client_protocol: Option<u8>,
 }
 
 fn create_unique(path: &Path) -> io::Result<File> {
@@ -73,7 +78,7 @@ impl TraceWriter {
         let h = header;
         writeln!(
             out,
-            "{{\"penflow_trace\":1,\"tablet\":[{},{}],\"target\":[{},{},{},{},{}],\"vscreen\":[{},{},{},{}]}}",
+            "{{\"penflow_trace\":1,\"tablet\":[{},{}],\"target\":[{},{},{},{},{}],\"vscreen\":[{},{},{},{}],\"client\":{}}}",
             h.tablet.0,
             h.tablet.1,
             h.target.0,
@@ -85,6 +90,7 @@ impl TraceWriter {
             h.vscreen.1,
             h.vscreen.2,
             h.vscreen.3,
+            h.client_protocol.unwrap_or(0),
         )?;
         out.flush()?;
         Ok(Self {

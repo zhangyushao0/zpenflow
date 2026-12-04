@@ -372,18 +372,21 @@ impl MfSession {
         let finished_at = Instant::now();
 
         let raw_bytes = read_sample_bytes(&sample)?;
+        // Only the NAL headers before the first slice are looked at; most
+        // packets carry no SPS and go out as read.
+        let (is_keyframe, has_sps) = leading_nals(&raw_bytes, self.cfg.codec);
         // Patch SPS NAL(s) — see sps_patcher module docs.
-        let bytes = match super::sps_patcher::patch_packet_for_low_latency_dpb(
-            self.cfg.codec,
-            &raw_bytes,
-        ) {
-            Ok(patched) => {
-                // One-shot diagnostic on the first SPS-containing packet:
-                // dump the SPS NAL bytes pre/post so we can verify the
-                // patch actually took effect (and didn't silently
-                // fall back via `unwrap_or` due to a parser error).
-                static FIRST_DUMP: std::sync::Once = std::sync::Once::new();
-                FIRST_DUMP.call_once(|| {
+        let bytes = if !has_sps {
+            raw_bytes
+        } else {
+            match super::sps_patcher::patch_packet_for_low_latency_dpb(self.cfg.codec, &raw_bytes) {
+                Ok(patched) => {
+                    // One-shot diagnostic on the first SPS-containing packet:
+                    // dump the SPS NAL bytes pre/post so we can verify the
+                    // patch actually took effect (and didn't silently
+                    // fall back via `unwrap_or` due to a parser error).
+                    static FIRST_DUMP: std::sync::Once = std::sync::Once::new();
+                    FIRST_DUMP.call_once(|| {
                     let raw_sps = find_sps_nal(self.cfg.codec, &raw_bytes);
                     let new_sps = find_sps_nal(self.cfg.codec, &patched);
                     if let (Some(r), Some(n)) = (raw_sps, new_sps) {
@@ -412,15 +415,16 @@ impl MfSession {
                         );
                     }
                 });
-                patched
-            }
-            Err(e) => {
-                eprintln!(
-                    "[sps_patcher] codec={:?} patch FAILED: {:?} (falling back to raw bytes — \
+                    patched
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[sps_patcher] codec={:?} patch FAILED: {:?} (falling back to raw bytes — \
                      decoder will see encoder's original SPS)",
-                    self.cfg.codec, e
-                );
-                raw_bytes
+                        self.cfg.codec, e
+                    );
+                    raw_bytes
+                }
             }
         };
         // Match MF's preserved 1:1 input/output ordering: the head of the
@@ -444,7 +448,6 @@ impl MfSession {
             }
         };
 
-        let is_keyframe = first_nal_is_idr(&bytes, self.cfg.codec);
         // First IDR carries the codec's parameter sets (HEVC: VPS+SPS+PPS;
         // H.264: SPS+PPS); cache the whole packet so the protocol layer
         // can extract csd-0.
@@ -1135,12 +1138,17 @@ fn read_sample_bytes(sample: &IMFSample) -> EngineResult<Vec<u8>> {
     Ok(bytes)
 }
 
-fn first_nal_is_idr(bytes: &[u8], codec: Codec) -> bool {
-    // Walk Annex-B start codes, classify the first VCL NAL we see.
+/// What the NAL units up to the first slice say: whether that slice is a
+/// keyframe (IDR, or CRA for HEVC), and whether a sequence parameter set
+/// came before it. Stops at the first slice, so it reads a few bytes of a
+/// packet, not all of it.
+fn leading_nals(bytes: &[u8], codec: Codec) -> (bool, bool) {
     //   HEVC: header is 2 bytes, nal_unit_type = (byte0 >> 1) & 0x3F.
-    //         VCL types are 0..=31; IDR_W_RADL=19 / IDR_N_LP=20 / CRA=21.
+    //         VCL types are 0..=31; IDR_W_RADL=19 / IDR_N_LP=20 / CRA=21;
+    //         SPS = 33.
     //   H.264: header is 1 byte, nal_unit_type = byte0 & 0x1F.
-    //         VCL types are 1..=5; IDR slice = 5.
+    //         VCL types are 1..=5; IDR slice = 5; SPS = 7.
+    let mut sps = false;
     let mut i = 0;
     while i + 3 < bytes.len() {
         let off = if bytes[i..].starts_with(&[0, 0, 0, 1]) {
@@ -1158,22 +1166,77 @@ fn first_nal_is_idr(bytes: &[u8], codec: Codec) -> bool {
             Codec::H264 => {
                 let nal_type = bytes[off] & 0x1F;
                 if (1..=5).contains(&nal_type) {
-                    return nal_type == 5;
+                    return (nal_type == 5, sps);
                 }
-                // Non-VCL (SPS/PPS/SEI/AUD); keep scanning.
+                sps |= nal_type == 7;
                 i = off + 1;
             }
             Codec::Hevc => {
                 let nal_type = (bytes[off] >> 1) & 0x3F;
                 if nal_type < 32 {
-                    return matches!(nal_type, 19..=21);
+                    return (matches!(nal_type, 19..=21), sps);
                 }
-                // Non-VCL; keep scanning.
+                sps |= nal_type == 33;
                 i = off + 2;
             }
         }
     }
-    false
+    (false, sps)
+}
+
+#[cfg(test)]
+mod nal_tests {
+    use super::*;
+
+    #[test]
+    fn leading_nals_finds_keyframes_and_parameter_sets() {
+        // HEVC: VPS(32) SPS(33) PPS(34) IDR_W_RADL(19).
+        let hevc_idr = [
+            0,
+            0,
+            0,
+            1,
+            32 << 1,
+            1,
+            0xAA,
+            0,
+            0,
+            0,
+            1,
+            33 << 1,
+            1,
+            0xBB,
+            0,
+            0,
+            1,
+            34 << 1,
+            1,
+            0,
+            0,
+            1,
+            19 << 1,
+            1,
+            0xCC,
+        ];
+        assert_eq!(leading_nals(&hevc_idr, Codec::Hevc), (true, true));
+        // HEVC trailing picture (TRAIL_R = 1).
+        assert_eq!(
+            leading_nals(&[0, 0, 0, 1, 1 << 1, 1, 0xDD], Codec::Hevc),
+            (false, false)
+        );
+        // H.264: SPS(7) PPS(8) IDR(5), then a P slice (1) after an SEI (6).
+        assert_eq!(
+            leading_nals(
+                &[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3],
+                Codec::H264
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            leading_nals(&[0, 0, 1, 0x06, 9, 0, 0, 1, 0x41, 4], Codec::H264),
+            (false, false)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1520,7 +1583,7 @@ mod tests {
 
     /// Same as `session_emits_keyframe` but for H.264 — verifies the new
     /// codec dispatch in `pick_mft_for_adapter` / `configure_video_output_type`
-    /// / `first_nal_is_idr` actually works on the dev rig's NVIDIA H.264 MFT.
+    /// / `leading_nals` actually works on the dev rig's NVIDIA H.264 MFT.
     #[test]
     #[ignore = "requires real D3D11 + Media Foundation hardware encoder; GitHub windows-latest VM has no GPU"]
     fn session_emits_keyframe_h264() {
