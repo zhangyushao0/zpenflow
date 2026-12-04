@@ -64,6 +64,10 @@ pub enum EngineError {
     #[error("the capture/encode thread stopped: {0}")]
     PipelineStopped(String),
 
+    /// The media worker process failed (`crate::worker`).
+    #[error("media worker: {0}")]
+    Worker(String),
+
     /// The capture/encode thread delivered no packet in time.
     #[error("no encoded frame within {0:?}")]
     NoFirstPacket(Duration),

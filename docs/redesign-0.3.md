@@ -188,18 +188,21 @@ Capture + colour conversion + encode can run in a **media worker process**,
   (`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`,
   `"GpuPreference=1;"` for power saving / integrated or `"=2;"` for high
   performance / dedicated). The value is per user, needs no elevation, and
-  is read when the process starts. The worker confirms its placement by
-  reporting the first DXGI adapter in its hello message; a mismatch fails
-  verification of that candidate.
-- It speaks a tiny binary protocol over an anonymous pipe pair:
-  `Start{route, monitor, codec, bitrate, fps, pts_epoch_qpc}` →
-  `Started{frame size, rotation, adapter, encoder}` or `Failed{typed error}`;
-  then a stream of `Packet{pts, keyframe, encode_us, bytes}`; control
-  messages `RequestIdr`, `Stop`. Timestamps cross as QPC ticks (system-wide).
-- The session sees a `VideoSource` trait with two implementations: the
-  in-process `Engine` and `WorkerEngine`. Its surface is what the session
-  already uses: packet queue, `request_idr`, `failure`, `monitor`,
-  `frame_size`, `frame_rotation_degrees`, `stop`.
+  is read when the process starts. Both preferences are candidates, the
+  one matching the driving GPU first, in case Windows places the worker
+  elsewhere.
+- It speaks a tiny binary protocol over its stdin and stdout:
+  `START{display, codecs, bitrate, fps, time since the session epoch}` →
+  `STARTED{frame size, rotation, codec, route}` or `FAILED{reason}`; then
+  a stream of `PACKET{pts, keyframe, encode_us, bytes}`; control messages
+  `REQUEST_IDR`, `STOP` (end of input also means stop). The worker runs
+  its own in-process route list and logs it; its stderr is copied into the
+  GUI's log with a `[media]` prefix, so the log shows which GPU it landed
+  on.
+- `Engine` keeps its surface (packet queue, `request_idr`, `failure`,
+  `monitor`, `frame_size`, `frame_rotation_degrees`, `stop`) and runs
+  either a local pipeline or a `WorkerEngine`, so the session doesn't
+  change.
 - The GUI process keeps everything else: virtual display, transport, input
   injection, settings.
 

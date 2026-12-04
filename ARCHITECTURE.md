@@ -13,9 +13,10 @@ zpenflow/
 │   ├── penflow-core/                   # capture + encode + WinRT inject engine
 │   └── penflow-server/                 # tokio session orchestrator
 ├── apps/
-│   └── penflow-gui/                    # Tauri 2.x desktop app
-│       ├── src-tauri/                  # Rust backend
-│       └── ui/                         # static HTML / CSS frontend
+│   ├── penflow-gui/                    # Tauri 2.x desktop app
+│   │   ├── src-tauri/                  # Rust backend
+│   │   └── ui/                         # static HTML / CSS frontend
+│   └── penflow-media/                  # media worker: capture + encode on a chosen GPU
 ├── android/                            # Android client (Kotlin)
 ├── tools/vdd/                          # Virtual Display Driver settings
 ├── installer/                          # WiX MSI sources (future)
@@ -30,7 +31,8 @@ zpenflow/
 | `penflow-transport` | `Transport` trait + concrete transports. | — |
 | `penflow-core` | DXGI capture, MF encode, WinRT pen + touch inject, time-sync. | `protocol` |
 | `penflow-server` | Tokio session loop: handshake → dispatch → telemetry. | `core`, `protocol`, `transport` |
-| `penflow-gui` | Tauri app — owns the engine in-process (no IPC). | `server`, `core` |
+| `penflow-gui` | Tauri app. Runs the engine in-process, or in the media worker when a route needs another GPU. | `server`, `core` |
+| `penflow-media` | The media worker process (`penflow_core::worker`). | `core` |
 
 ## The Transport trait
 

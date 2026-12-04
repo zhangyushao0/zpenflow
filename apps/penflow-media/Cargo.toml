@@ -1,0 +1,15 @@
+[package]
+name = "penflow-media"
+description = "Penflow's media worker: captures and encodes a display on the GPU it was started on"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "penflow-media"
+path = "src/main.rs"
+
+[dependencies]
+penflow-core = { path = "../../crates/penflow-core" }

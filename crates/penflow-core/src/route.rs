@@ -30,6 +30,7 @@ use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIFactory6, DXGI_ERROR_NO
 
 use crate::error::{EngineError, EngineResult};
 use crate::monitors::MonitorInfo;
+use crate::worker::GpuPreference;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CaptureMethod {
@@ -132,6 +133,9 @@ pub struct Facts {
     pub driving: Option<Gpu>,
     /// The GPU this process renders on.
     pub process: Option<Gpu>,
+    /// The GPU Windows gives a process that asks for power saving: the
+    /// integrated GPU of a two-GPU laptop.
+    pub power_saving: Option<i64>,
 }
 
 impl Facts {
@@ -149,11 +153,21 @@ impl Facts {
             });
         let driving = crate::display_config::driving_adapter_luid(&monitor.device_name)
             .and_then(|luid| gpus.iter().find(|g| g.luid == luid).cloned());
+        let power_saving = unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                0,
+                windows::Win32::Graphics::Dxgi::DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+            )
+        }
+        .and_then(|a| unsafe { a.GetDesc1() })
+        .ok()
+        .map(|d| crate::display_config::luid_to_i64(d.AdapterLuid));
         Self {
             display: monitor.device_name.clone(),
             listed,
             driving,
             process: gpus.first().cloned(),
+            power_saving,
         }
     }
 
@@ -186,48 +200,95 @@ impl Facts {
     }
 }
 
-/// One way to capture: a method on a GPU.
+/// Where capture and encode run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Placement {
+    /// In this process.
+    InProcess,
+    /// In the media worker process, started with this GPU preference
+    /// (`crate::worker`).
+    Worker(GpuPreference),
+}
+
+/// One way to capture: a method on a GPU, here or in the worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
+    pub placement: Placement,
     pub method: CaptureMethod,
     pub gpu: Gpu,
 }
 
+impl Candidate {
+    fn key(&self) -> RouteKey {
+        (self.placement, self.method, self.gpu.luid)
+    }
+}
+
 impl fmt::Display for Candidate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} on {}", self.method, self.gpu.name)
+        write!(f, "{} on {}", self.method, self.gpu.name)?;
+        if let Placement::Worker(pref) = self.placement {
+            write!(f, " in the media worker ({pref})")?;
+        }
+        Ok(())
     }
 }
 
 /// The routes to try, best first:
-/// 1. desktop duplication on the listed adapter (the only place it works);
+/// 1. desktop duplication on the listed adapter (the only place it works
+///    in this process);
 /// 2. Windows.Graphics.Capture on the driving GPU, if that is another one;
-/// 3. Windows.Graphics.Capture on the listed adapter (DWM copies each
+/// 3. if it is, desktop duplication in the media worker, started on the
+///    driving GPU (and, in case Windows placed it elsewhere, with the
+///    other preference). Needed where Windows 10 refuses
+///    Windows.Graphics.Capture across GPUs (#47); skipped with
+///    `with_worker` false (in the worker itself);
+/// 4. Windows.Graphics.Capture on the listed adapter (DWM copies each
 ///    frame across GPUs if it doesn't drive the display).
 ///
-/// `forced` keeps only one method (`PENFLOW_CAPTURE`, for testing). Routes
-/// demoted for this setup go last.
-pub fn candidates(facts: &Facts, forced: Option<CaptureMethod>) -> Vec<Candidate> {
-    let mut list = vec![Candidate {
-        method: CaptureMethod::Dda,
-        gpu: facts.listed.clone(),
-    }];
-    if let Some(d) = facts
+/// `forced` keeps only one method (`PENFLOW_CAPTURE`, for testing);
+/// `PENFLOW_PLACEMENT=worker` keeps only the worker routes. Routes demoted
+/// for this setup go last.
+pub fn candidates(
+    facts: &Facts,
+    forced: Option<CaptureMethod>,
+    with_worker: bool,
+) -> Vec<Candidate> {
+    let here = |method, gpu: &Gpu| Candidate {
+        placement: Placement::InProcess,
+        method,
+        gpu: gpu.clone(),
+    };
+    let mut list = vec![here(CaptureMethod::Dda, &facts.listed)];
+    let other_driving = facts
         .driving
         .as_ref()
-        .filter(|d| d.luid != facts.listed.luid)
-    {
-        list.push(Candidate {
-            method: CaptureMethod::Wgc,
-            gpu: d.clone(),
-        });
+        .filter(|d| d.luid != facts.listed.luid);
+    if let Some(d) = other_driving {
+        list.push(here(CaptureMethod::Wgc, d));
     }
-    list.push(Candidate {
-        method: CaptureMethod::Wgc,
-        gpu: facts.listed.clone(),
-    });
+    let worker_only = with_worker && worker_forced();
+    if with_worker && (other_driving.is_some() || worker_only) {
+        let target = other_driving.unwrap_or(&facts.listed);
+        let first = if facts.power_saving == Some(target.luid) {
+            GpuPreference::PowerSaving
+        } else {
+            GpuPreference::HighPerformance
+        };
+        for pref in [first, first.other()] {
+            list.push(Candidate {
+                placement: Placement::Worker(pref),
+                method: CaptureMethod::Dda,
+                gpu: target.clone(),
+            });
+        }
+    }
+    list.push(here(CaptureMethod::Wgc, &facts.listed));
     if let Some(f) = forced {
         list.retain(|c| c.method == f);
+    }
+    if worker_only {
+        list.retain(|c| c.placement != Placement::InProcess);
     }
     let demoted = DEMOTED
         .lock()
@@ -235,28 +296,36 @@ pub fn candidates(facts: &Facts, forced: Option<CaptureMethod>) -> Vec<Candidate
         .and_then(|d| d.as_ref()?.get(&facts.setup_key()).cloned())
         .unwrap_or_default();
     // Stable: the order among demoted (and among kept) routes stays.
-    list.sort_by_key(|c| demoted.contains(&(c.method, c.gpu.luid)));
+    list.sort_by_key(|c| demoted.contains(&c.key()));
     list
 }
 
-/// A capture method on a GPU (by LUID).
-type RouteKey = (CaptureMethod, i64);
+/// A placement and capture method on a GPU (by LUID).
+type RouteKey = (Placement, CaptureMethod, i64);
 
 /// Routes that failed while streaming, per display setup.
 static DEMOTED: Mutex<Option<HashMap<String, Vec<RouteKey>>>> = Mutex::new(None);
 
-/// Try `method` on `gpu_luid` last for this setup from now on.
+/// Try `method` on `gpu_luid` in this process last for this setup from now
+/// on.
 pub fn demote(setup_key: &str, method: CaptureMethod, gpu_luid: i64) {
+    let key = (Placement::InProcess, method, gpu_luid);
     if let Ok(mut d) = DEMOTED.lock() {
         let list = d
             .get_or_insert_with(HashMap::new)
             .entry(setup_key.to_string())
             .or_default();
-        if !list.contains(&(method, gpu_luid)) {
-            list.push((method, gpu_luid));
+        if !list.contains(&key) {
+            list.push(key);
             eprintln!("[route] {setup_key}: {method} will be tried last from now on");
         }
     }
+}
+
+/// `PENFLOW_PLACEMENT=worker`: only routes in the media worker (for
+/// testing it on a machine with one GPU).
+fn worker_forced() -> bool {
+    std::env::var("PENFLOW_PLACEMENT").is_ok_and(|v| v.eq_ignore_ascii_case("worker"))
 }
 
 /// `PENFLOW_CAPTURE=dda` or `=wgc` (for testing).
@@ -289,20 +358,33 @@ mod tests {
         Facts {
             display: display.into(),
             process: Some(listed.clone()),
+            power_saving: driving.as_ref().map(|d| d.luid),
             listed,
             driving,
         }
     }
 
     fn methods(list: &[Candidate]) -> Vec<(CaptureMethod, i64)> {
-        list.iter().map(|c| (c.method, c.gpu.luid)).collect()
+        list.iter()
+            .filter(|c| c.placement == Placement::InProcess)
+            .map(|c| (c.method, c.gpu.luid))
+            .collect()
+    }
+
+    fn workers(list: &[Candidate]) -> Vec<GpuPreference> {
+        list.iter()
+            .filter_map(|c| match c.placement {
+                Placement::Worker(p) => Some(p),
+                Placement::InProcess => None,
+            })
+            .collect()
     }
 
     #[test]
     fn a_display_on_the_process_gpu_tries_duplication_first() {
         let f = facts("\\\\.\\DISPLAY_A", gpu(1, "dGPU"), Some(gpu(1, "dGPU")));
         assert_eq!(
-            methods(&candidates(&f, None)),
+            methods(&candidates(&f, None, true)),
             [(CaptureMethod::Dda, 1), (CaptureMethod::Wgc, 1)]
         );
     }
@@ -312,7 +394,7 @@ mod tests {
         // #47: the panel is listed under the dGPU but driven by the iGPU.
         let f = facts("\\\\.\\DISPLAY_B", gpu(1, "dGPU"), Some(gpu(2, "iGPU")));
         assert_eq!(
-            methods(&candidates(&f, None)),
+            methods(&candidates(&f, None, true)),
             [
                 (CaptureMethod::Dda, 1),
                 (CaptureMethod::Wgc, 2),
@@ -322,10 +404,38 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_driven_by_the_other_gpu_gets_worker_routes_after_wgc_there() {
+        let f = facts("\\\\.\\DISPLAY_F", gpu(1, "dGPU"), Some(gpu(2, "iGPU")));
+        let list = candidates(&f, None, true);
+        let order: Vec<_> = list.iter().map(|c| (c.placement, c.method)).collect();
+        assert_eq!(
+            order,
+            [
+                (Placement::InProcess, CaptureMethod::Dda),
+                (Placement::InProcess, CaptureMethod::Wgc),
+                (
+                    Placement::Worker(GpuPreference::PowerSaving),
+                    CaptureMethod::Dda
+                ),
+                (
+                    Placement::Worker(GpuPreference::HighPerformance),
+                    CaptureMethod::Dda
+                ),
+                (Placement::InProcess, CaptureMethod::Wgc),
+            ]
+        );
+        assert!(list[2..4].iter().all(|c| c.gpu.luid == 2));
+        // Not in the worker itself, nor where one GPU does everything.
+        assert!(workers(&candidates(&f, None, false)).is_empty());
+        let single = facts("\\\\.\\DISPLAY_G", gpu(1, "GPU"), Some(gpu(1, "GPU")));
+        assert!(workers(&candidates(&single, None, true)).is_empty());
+    }
+
+    #[test]
     fn forcing_a_method_keeps_only_it() {
         let f = facts("\\\\.\\DISPLAY_C", gpu(1, "dGPU"), Some(gpu(2, "iGPU")));
         assert_eq!(
-            methods(&candidates(&f, Some(CaptureMethod::Wgc))),
+            methods(&candidates(&f, Some(CaptureMethod::Wgc), true)),
             [(CaptureMethod::Wgc, 2), (CaptureMethod::Wgc, 1)]
         );
     }
@@ -336,12 +446,12 @@ mod tests {
         let other = facts("\\\\.\\DISPLAY_E", gpu(1, "GPU-P"), Some(gpu(1, "GPU-P")));
         demote(&vm.setup_key(), CaptureMethod::Dda, 1);
         assert_eq!(
-            methods(&candidates(&vm, None)),
+            methods(&candidates(&vm, None, true)),
             [(CaptureMethod::Wgc, 1), (CaptureMethod::Dda, 1)]
         );
         // E.g. the virtual display after duplicate mode demoted the panel.
         assert_eq!(
-            methods(&candidates(&other, None)),
+            methods(&candidates(&other, None, true)),
             [(CaptureMethod::Dda, 1), (CaptureMethod::Wgc, 1)]
         );
     }
@@ -352,7 +462,7 @@ mod tests {
         for m in crate::monitors::enumerate(&factory).expect("enumerate") {
             if m.attached_to_desktop && !m.adapter_is_software {
                 let f = Facts::gather(&factory, &m);
-                assert!(!candidates(&f, None).is_empty());
+                assert!(!candidates(&f, None, true).is_empty());
                 eprintln!("{}", f.describe());
             }
         }

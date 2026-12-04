@@ -90,9 +90,15 @@ jobs:
         shell: pwsh
         run: ./installer/fetch-vmulti.ps1
 
+      - name: Build the media worker
+        # penflow-media.exe captures and encodes in its own process on the
+        # GPU a route needs (crates/penflow-core/src/worker.rs). Built
+        # first: tauri.release.json bundles it next to penflow-gui.exe.
+        run: cargo build --release -p penflow-media
+
       - name: Build MSI bundle
         working-directory: apps/penflow-gui
-        run: cargo tauri build --bundles msi
+        run: cargo tauri build --bundles msi --config src-tauri/tauri.release.json
 
       - name: Check the GUI needs no VC++ runtime
         # A fresh Windows has no VC++ redistributable. v0.2.0's first build
@@ -115,6 +121,15 @@ jobs:
             if ($exports -notmatch $sym) { throw "penflow-gui.exe doesn't export $sym" }
           }
           Write-Host "penflow-gui.exe asks for the dedicated GPU"
+          # The media worker must not ask for a GPU itself: Windows'
+          # per-app preference, set before it starts, decides.
+          $deps = & $dumpbin.FullName /nologo /dependents target/release/penflow-media.exe
+          if ($deps | Select-String -Pattern 'VCRUNTIME|MSVCP') { throw "penflow-media.exe needs the VC++ runtime" }
+          $exports = & $dumpbin.FullName /nologo /exports target/release/penflow-media.exe | Out-String
+          if ($exports -match 'NvOptimusEnablement|AmdPowerXpressRequestHighPerformance') {
+            throw "penflow-media.exe exports a GPU preference"
+          }
+          Write-Host "penflow-media.exe has no VC++ runtime imports and no GPU exports"
 
       - name: Locate MSI
         id: msi
