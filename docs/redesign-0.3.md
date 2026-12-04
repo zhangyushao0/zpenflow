@@ -283,20 +283,27 @@ captures a frame) and logged, so one log from #47 confirms or refutes them.
 
 ## 6. Latency
 
-| Stage | Today | Target |
+| Stage | Before | Now |
 |---|---|---|
-| Packet queue (engine → sender) | 8, drop oldest | 2, drop oldest + request keyframe |
-| Per-frame hand-off | `spawn_blocking` per frame | one long-lived sender |
-| Packet copies on the PC | 4 + SPS scan of every packet | 1 (encoder sample → `Bytes`), SPS patch on keyframes only, vectored write |
+| Packet queue (engine → sender) | 8, drop oldest | 2, drop oldest; the frame pump skips to the next keyframe and asks for one |
+| Per-frame hand-off | `spawn_blocking` per frame | one blocking frame-pump thread per stream |
+| Packet copies on the PC | 4, plus an SPS scan and copy of every packet | 2 (encoder sample → `Vec`, `Vec` → message); only packets with an SPS are patched; the keyframe check reads the NAL headers before the first slice |
 | Android decoder input queue | 8 | 3 |
-| Keyframe requests (Android) | max 1 per 500 ms, can wait a full GOP | coalesced, never dropped |
-| Pen dispatch (Android) | vsync-batched | `requestUnbufferedDispatch` for stylus |
-| Pen message write (Android) | 3+ writes + flush per sample | one write per batch |
-| Pen leave | held 50 ms on tablet **and** 50 ms on PC | PC filter only for clients older than `CLIENT_PROTOCOL_REAL_LEAVE` |
-| Virtual display start | fixed 500 ms sleep; SetDisplayConfig every 1 s | wait on attach; apply topology until attached |
+| Keyframe requests (Android) | max 1 per 500 ms, later ones dropped (could wait a full GOP) | max 1 per 500 ms, a later one is sent when the window ends |
+| Pen dispatch (Android) | vsync-batched | unbuffered for the pointer source class (Android 11+) |
+| Pen message write (Android) | 3 writes + flush per sample | one write per message; queued pen samples go out in one write (up to 32) |
+| Pen leave | held 50 ms on the tablet **and** on the PC | PC filter only for clients older than `CLIENT_PROTOCOL_REAL_LEAVE`; traces record the client's protocol so replay matches |
 
-Encoder: set a VBV buffer of 1–2 frames where the MFT accepts it, so
-keyframes don't burst far above the per-frame budget.
+Not changed, with the reason:
+
+- **Encoder VBV.** Setting `CODECAPI_AVEncCommonBufferSize` to two frames
+  barely changes NVENC's keyframes (135 KB → 126 KB at 10 Mbps, 120 fps,
+  against a two-frame budget of 21 KB), so it isn't set.
+- **Virtual display start.** The topology is already applied until the
+  monitor attaches; the 500 ms settle after it stays until it is measured
+  on real hardware (a capture that fails on an unsettled output would
+  move the session to a slower route). It costs time once per connect,
+  not per frame.
 
 ## 7. Input
 

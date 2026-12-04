@@ -5,7 +5,9 @@ use penflow_core::inject::binding::PenButtonProfile;
 use penflow_core::inject::coords::AffineTransform;
 use penflow_core::inject::model::{OsAction, PenBackendKind, RecordingSink};
 use penflow_core::inject::win_ink::InputInjector;
-use penflow_protocol::{PenEvent, TouchEvent, MSG_PEN_EVENT, MSG_TOUCH_EVENT};
+use penflow_protocol::{
+    PenEvent, TouchEvent, CLIENT_PROTOCOL_REAL_LEAVE, MSG_PEN_EVENT, MSG_TOUCH_EVENT,
+};
 use penflow_server::leave_filter::LeaveFilter;
 use penflow_server::session::{pen_sample_from_event, touch_points_from_event};
 
@@ -45,37 +47,29 @@ pub fn transform_for(trace: &Trace) -> AffineTransform {
     AffineTransform::from_normalized_to_rect(x, y, w, h, rot)
 }
 
-/// Replay `trace` offline. `disable_touch` mirrors the session option.
+/// Replay `trace` offline, handling pen leaves the way a live session does
+/// for the client that recorded it (a trace without the client's protocol
+/// version is taken as protocol 0). `disable_touch` mirrors the session
+/// option.
 pub fn replay_offline(
     trace: &Trace,
     profile: PenButtonProfile,
     backend: PenBackendKind,
     disable_touch: bool,
 ) -> Result<Replay, String> {
-    replay_offline_as(trace, profile, backend, disable_touch, false)
-}
-
-/// Like [`replay_offline`], for a client that announced a protocol version:
-/// `release_on_leave` is what the live session sets for it
-/// (`protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE`).
-pub fn replay_offline_as(
-    trace: &Trace,
-    profile: PenButtonProfile,
-    backend: PenBackendKind,
-    disable_touch: bool,
-    release_on_leave: bool,
-) -> Result<Replay, String> {
+    let client = trace.header.client_protocol.unwrap_or(0);
     let coords = transform_for(trace);
     let rec = RecordingSink::new();
     let mut inj = InputInjector::with_sink(backend, Box::new(rec.clone()));
     inj.set_pen_profile(profile);
-    inj.set_release_bindings_on_leave(release_on_leave);
+    inj.set_release_bindings_on_leave(client >= CLIENT_PROTOCOL_REAL_LEAVE);
     rec.take();
 
     let mut steps = Vec::with_capacity(trace.frames.len());
-    // Same leave filter as the live session, driven by the trace's own
-    // receive times instead of a wall clock.
+    // Same leave filter as the live session (old clients only), driven by
+    // the trace's own receive times instead of a wall clock.
     let mut filter = LeaveFilter::new();
+    let filter_leaves = client < CLIENT_PROTOCOL_REAL_LEAVE;
     let t0 = std::time::Instant::now();
     let at = |t_us: u64| t0 + std::time::Duration::from_micros(t_us);
     for f in &trace.frames {
@@ -90,7 +84,12 @@ pub fn replay_offline_as(
         let input = match f.msg_id {
             MSG_PEN_EVENT => {
                 let pe = PenEvent::decode(&f.payload).map_err(|e| format!("t={}: {e}", f.t_us))?;
-                for ev in filter.push(pe, at(f.t_us)) {
+                let events = if filter_leaves {
+                    filter.push(pe, at(f.t_us))
+                } else {
+                    vec![pe]
+                };
+                for ev in events {
                     let s = pen_sample_from_event(&ev, &coords, trace.header.vscreen);
                     let _ = inj.inject_pen(&s);
                 }

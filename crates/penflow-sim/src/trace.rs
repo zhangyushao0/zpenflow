@@ -57,6 +57,7 @@ pub fn parse(text: &str) -> Result<Trace, String> {
             g[4] as u32,
         ),
         vscreen: (v[0] as i32, v[1] as i32, v[2] as u32, v[3] as u32),
+        client_protocol: head.get("client").and_then(Value::as_u64).map(|c| c as u8),
     };
     let mut frames = Vec::new();
     for (i, line) in lines.enumerate() {

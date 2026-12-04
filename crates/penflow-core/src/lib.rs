@@ -145,7 +145,7 @@ impl Engine {
             // last captured frame at the configured fps" — *configured*
             // fps, not "as fast as the pipeline can spin".
             acquire_timeout: Duration::from_millis(16),
-            packet_queue_capacity: 8,
+            packet_queue_capacity: 2,
             pts_epoch: None,
             with_worker: true,
         }

@@ -9,13 +9,14 @@ package dev.penflow
  * references a picture the decoder never saw, which shows as smeared
  * garbage until the stream happens to send a keyframe.
  *
- * So: at most [maxFrames] wait here. On overflow the queue is cleared and
+ * So: at most [maxFrames] wait here (3: every frame waiting here is a
+ * frame of latency). On overflow the queue is cleared and
  * the stream "needs a keyframe": non-key frames are dropped until one
  * arrives, and the caller is told to ask the PC for one (MSG_REQUEST_IDR).
  * [needKeyframe] does the same for a frame lost elsewhere (one too big
  * for the decoder's input buffer).
  */
-class DecoderInputQueue(private val maxFrames: Int = 8) {
+class DecoderInputQueue(private val maxFrames: Int = 3) {
 
     class Frame(val ptsNs: Long, val data: ByteArray, val isKeyframe: Boolean)
 

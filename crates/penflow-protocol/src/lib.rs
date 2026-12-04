@@ -370,6 +370,26 @@ impl VideoFrame {
         buf
     }
 
+    /// The whole `MSG_VIDEO_FRAME` message (header included), built in one
+    /// allocation: the same bytes as `encode_frame(MSG_VIDEO_FRAME,
+    /// &self.encode())` without copying the coded frame twice.
+    pub fn encode_message(&self) -> Vec<u8> {
+        let extended = self.flags & FRAME_FLAG_EXTENDED != 0;
+        let header = 8 + 1 + if extended { 8 } else { 0 };
+        let len = header + self.coded.len();
+        let mut buf = Vec::with_capacity(5 + len);
+        buf.push(MSG_VIDEO_FRAME);
+        buf.extend_from_slice(&(len as u32).to_be_bytes());
+        buf.extend_from_slice(&self.pts_ns.to_be_bytes());
+        buf.push(self.flags);
+        if extended {
+            buf.extend_from_slice(&self.capture_us.unwrap_or(0).to_be_bytes());
+            buf.extend_from_slice(&self.encode_us.unwrap_or(0).to_be_bytes());
+        }
+        buf.extend_from_slice(&self.coded);
+        buf
+    }
+
     /// Decode the payload of a `MSG_VIDEO_FRAME` frame.
     pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         if payload.len() < 9 {
@@ -893,6 +913,23 @@ mod tests {
         let bytes = vf.encode();
         let decoded = VideoFrame::decode(&bytes).unwrap();
         assert_eq!(decoded, vf);
+    }
+
+    #[test]
+    fn video_frame_message_matches_framing_the_payload() {
+        for flags in [0, FRAME_FLAG_KEYFRAME | FRAME_FLAG_EXTENDED] {
+            let vf = VideoFrame {
+                pts_ns: -5,
+                flags,
+                capture_us: None,
+                encode_us: Some(77),
+                coded: vec![1, 2, 3, 4, 5],
+            };
+            assert_eq!(
+                vf.encode_message(),
+                encode_frame(MSG_VIDEO_FRAME, &vf.encode())
+            );
+        }
     }
 
     #[test]
