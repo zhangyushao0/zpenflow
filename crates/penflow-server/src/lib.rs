@@ -10,6 +10,8 @@
 pub mod leave_filter;
 pub mod logfile;
 #[cfg(windows)]
+pub mod outbound;
+#[cfg(windows)]
 pub mod session;
 pub mod trace;
 #[cfg(windows)]

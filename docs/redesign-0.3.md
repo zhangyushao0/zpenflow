@@ -242,9 +242,10 @@ captures a frame) and logged, so one log from #47 confirms or refutes them.
   control channel (time-sync replies, telemetry, goodbye) that is always
   served first, and a video slot of depth 1–2 that keeps the newest frame
   (a dropped frame triggers a keyframe request to the engine).
-- Every write has a timeout (2 s); a read-idle timeout (5 s; the tablet
-  pings at 1 Hz) ends dead sessions. The HELLO exchange has a 5 s timeout on
-  both sides.
+- Every write has a timeout (2 s); a read-idle timeout (10 s; the tablet
+  pings at 1 Hz) ends dead sessions. The tablet has 5 s to send
+  `HELLO_ANDROID`; the PC's `HELLO_PC` waits for the engine, so the
+  tablet side has no such timeout.
 - `read_loop` never waits on a write. Today pen injection waits behind a
   video frame being written to a congested socket because time-sync replies
   take the shared writer lock (`session.rs:1423`).
@@ -252,20 +253,30 @@ captures a frame) and logged, so one log from #47 confirms or refutes them.
 
 ### 5.2 Engine recovery inside the session
 
-- `failure()` returns a typed `EngineFailure` (display changed, capture
-  lost, encoder stalled, panic) instead of a string.
-- On a recoverable failure the session rebuilds the media route and sends a
-  new `VIDEO_CONFIG`; the Android client re-creates its decoder. The
-  connection and the virtual display survive, so Windows doesn't rearrange
-  windows on every recovery.
+- When the engine fails mid-session (display changed, capture lost,
+  encoder or media worker died, a panic), the session starts a new engine
+  on the same display, sends `HELLO_PC` and `VIDEO_CONFIG` again, and the
+  Android client replaces its decoder. The connection, the input and the
+  virtual display survive, so Windows doesn't rearrange windows on every
+  recovery.
+- Only clients that send `HELLO_ANDROID.protocol_version` 2 or later
+  (`CLIENT_PROTOCOL_STREAM_RESTART`) get this; older clients ignore a
+  second `VIDEO_CONFIG`, so their session ends and they reconnect as
+  before.
+- At most 3 restarts a minute; the next failure ends the session with the
+  engine's reason.
+- Failures stay text: every kind gets the same treatment (restart within
+  the budget), so a typed failure would only be branched on by the log.
 - The encode thread runs under a guard that closes the packet queue and
-  records `EngineFailure::Panicked` if it unwinds (today a panic leaves the
-  queue open and the stream frozen with no error).
+  records the panic as the failure (a panic used to leave the queue open
+  and the stream frozen with no error). `PENFLOW_FAULT_PANIC_AFTER=N`
+  panics it once per process after N packets, to test recovery.
 
 ### 5.3 Transport and service lifetime
 
-- The ADB transport lives as long as the service, not one session; the
-  device watcher is restarted when it exits.
+- The ADB transport lives as long as the service, not one session, and is
+  opened again only when accepting fails; the device watcher is restarted
+  when it exits.
 - `accept` and every blocking engine/VDD call respond to Pause; blocking
   calls run on `spawn_blocking`.
 - `Service::start` recovers from a task that ended by panic.
@@ -326,7 +337,7 @@ Each phase is one PR, merged on green CI, verified as noted.
 | 1 | This document | review |
 | 2 | **Route selector, in-process**: facts (`QueryDisplayConfig` owner), candidates, verification, `routes.json`, structured log, codec fallback from `codec_caps`, removal of the process-wide capture statics | unit tests; host (single NVIDIA); Win11 GPU-P VM (DDA → WGC path); duplicate→extend regression test |
 | 3 | **Media worker** (`penflow-media.exe`, `VideoSource`, placement, MSI) | host and VM with the worker forced; the #47 reporter's log |
-| 4 | **Session reliability**: outbound task, timeouts, typed engine failures, panic guard, in-session engine restart, persistent transport | headless simulator scenarios (stalled writer, dead peer, engine panic); VM |
+| 4 | **Session reliability**: outbound task, timeouts, panic guard, in-session engine restart, persistent transport | headless simulator scenarios (stalled writer, dead peer, engine panic); VM |
 | 5 | **Latency**: queue depths, copies, keyframe request coalescing, Android input dispatch and batching, leave-filter gating, VDD start waits | `capture_latency` example, HUD numbers before/after on the MovinkPad |
 | 6 | **Input mapping and injector visibility** | sim scenario: monitor moved mid-session; VM |
 | 7 | **Cleanup and docs** | CI; read-through |

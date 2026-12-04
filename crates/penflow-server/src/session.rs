@@ -1,32 +1,29 @@
-//! One Penflow session: handshake + frame pump + input dispatch.
+//! One Penflow session: handshake, video, input.
 //!
-//! Lifecycle (design.md §9):
-//!
-//! 1. `transport.accept().await` — block until the Android client connects.
-//! 2. Read `MSG_HELLO_ANDROID` — record device caps, log them.
-//! 3. Start the engine; wait for the first keyframe.
-//! 4. Extract VPS+SPS+PPS from the keyframe → send `MSG_HELLO_PC` +
-//!    `MSG_VIDEO_CONFIG` (csd-0).
-//! 5. Spawn three tasks:
-//!    - `frame_pump` — pulls `EncodedPacket`s off `engine.packet_queue()`
-//!      and writes them as `MSG_VIDEO_FRAME`.
-//!    - `read_loop` — decodes inbound frames and dispatches them to the
-//!      pen / touch injectors / time-sync responder / IDR-request hook.
-//!    - `telemetry_pump` — every second, sends a `MSG_TELEMETRY` so the
-//!      Android HUD has a heartbeat.
-//! 6. `select!` until any task ends or `Session::stop()` is called; tear
-//!    down cleanly.
+//! 1. `transport.accept()`, then [`Outbound`] takes the write half: from
+//!    here on every message to the tablet goes through that one task,
+//!    control before video, each write with a deadline.
+//! 2. `MSG_HELLO_ANDROID` (with a timeout).
+//! 3. Bring up the virtual display if there is one, then start the engine
+//!    (both on blocking threads, both cancellable by `finish`).
+//! 4. Wait for the first keyframe, send `HELLO_PC`, `CLIENT_CONFIG`,
+//!    `VIDEO_CONFIG` and that frame.
+//! 5. Run the frame pump, the telemetry pump and the read loop (input,
+//!    time sync, keyframe requests; it ends a connection that goes silent)
+//!    until the tablet leaves, a write fails, the engine dies, or the
+//!    caller asks to finish.
+//! 6. Every way out sends `PC_GOODBYE`, then stops the engine and releases
+//!    the virtual display.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncRead;
 use tokio::sync::Mutex;
 
 use penflow_core::encoder::{Codec, EncodedPacket};
@@ -36,13 +33,13 @@ use penflow_core::inject::{PenSample, TouchPoint, TouchState};
 use penflow_core::monitors::MonitorInfo;
 use penflow_core::Engine;
 use penflow_protocol::{
-    encode_frame, extract_h264_nals, extract_hevc_nals, read_frame, write_frame, ClientConfig,
-    HelloAndroid, HelloPc, PenEvent, Telemetry, TimeSyncReq, TimeSyncResp, TouchEvent, VideoFrame,
-    CLIENT_CFG_FLAG_HUD, CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CODEC_CAPS_H264,
-    CODEC_CAPS_HEVC, CODEC_H264, CODEC_HEVC, FRAME_FLAG_EXTENDED, FRAME_FLAG_KEYFRAME,
-    MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG, MSG_HELLO_ANDROID, MSG_HELLO_PC, MSG_PC_GOODBYE,
-    MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY, MSG_TIME_SYNC_REQ, MSG_TIME_SYNC_RESP,
-    MSG_TOUCH_EVENT, MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
+    encode_frame, extract_h264_nals, extract_hevc_nals, read_frame, ClientConfig, HelloAndroid,
+    HelloPc, PenEvent, Telemetry, TimeSyncReq, TouchEvent, VideoFrame, CLIENT_CFG_FLAG_HUD,
+    CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CLIENT_PROTOCOL_STREAM_RESTART,
+    CODEC_CAPS_H264, CODEC_CAPS_HEVC, CODEC_H264, CODEC_HEVC, FRAME_FLAG_EXTENDED,
+    FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG, MSG_HELLO_ANDROID, MSG_HELLO_PC,
+    MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY, MSG_TIME_SYNC_REQ, MSG_TOUCH_EVENT,
+    MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
 };
 use penflow_transport::{Transport, TransportStream};
 
@@ -52,6 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::leave_filter::LeaveFilter;
+use crate::outbound::Outbound;
 use crate::trace::{TraceHeader, TraceWriter};
 
 use crate::vdd::{
@@ -71,6 +69,24 @@ pub enum SessionError {
     /// Underlying transport / protocol I/O failed.
     #[error("protocol error: {0}")]
     Protocol(#[from] penflow_protocol::ProtocolError),
+
+    /// The transport could not accept a connection; the caller should
+    /// open it again.
+    #[error("accepting a connection: {0}")]
+    Accept(#[source] std::io::Error),
+
+    /// The tablet connected but sent no `MSG_HELLO_ANDROID` in time.
+    #[error("no HELLO from the tablet within {0:?}")]
+    HelloTimeout(Duration),
+
+    /// Nothing arrived from the tablet for this long (it pings every
+    /// second): the connection is dead.
+    #[error("nothing from the tablet for {0:?}")]
+    ReadIdle(Duration),
+
+    /// A write to the tablet did not finish in time: it stopped reading.
+    #[error("the tablet stopped reading (a write took over {0:?})")]
+    WriteTimeout(Duration),
 
     /// Catch-all for transport-level I/O.
     #[error("I/O error: {0}")]
@@ -285,6 +301,44 @@ struct Stats {
 
 const ENCODE_RING_CAPACITY: usize = 256;
 
+/// How long the tablet has to send `HELLO_ANDROID` after connecting.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A session that hears nothing from the tablet this long is dead. The
+/// tablet sends a time-sync request every second.
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Engine restarts allowed within [`RESTART_WINDOW`]; one more ends the
+/// session.
+const MAX_RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+/// Recent engine restarts, to stop a restart loop.
+#[derive(Default)]
+struct Restarts(VecDeque<Instant>);
+
+impl Restarts {
+    /// Record a restart if the budget allows one.
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > RESTART_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= MAX_RESTARTS {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
+
+/// How long the end of a session waits for the goodbye to be written.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How often `frame_pump` repeats its IDR request while it waits for a
 /// keyframe after dropped frames.
 const RESYNC_IDR_RETRY: Duration = Duration::from_millis(500);
@@ -360,326 +414,336 @@ impl Session {
         }
     }
 
-    /// Run one session: open the engine, accept the transport stream, do the
-    /// handshake, pump frames + dispatch input until the client disconnects.
+    /// Run one session: accept a connection, do the handshake, stream video
+    /// and dispatch input until the client disconnects.
     ///
-    /// `events` (optional) receives lifecycle notifications. The function
-    /// returns after the connection ends or `stop` flag is set.
+    /// `events` (optional) receives lifecycle notifications.
     ///
-    /// `finish` (optional) — when the caller sends on the matching
-    /// `Sender`, the session wraps up cleanly (read loop aborts,
-    /// [`MSG_PC_GOODBYE`] written). `finish = None` means the session
-    /// runs until Android disconnects.
+    /// `finish` (optional): when the caller sends on (or drops) the matching
+    /// `Sender`, the session wraps up at whatever stage it is in (waiting
+    /// for a connection, starting the virtual display or the engine, or
+    /// streaming) and says goodbye to the tablet. `None` runs until the
+    /// tablet disconnects.
     pub async fn run(
-        mut self,
+        self,
         transport: Arc<dyn Transport>,
         events: Option<tokio::sync::mpsc::Sender<SessionEvent>>,
         finish: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<(), SessionError> {
-        if self.cfg.screen_off {
-            return self.run_screen_off(transport, events, finish).await;
-        }
-
         let session_start = Instant::now();
+        let mut finish = Finish::new(finish);
 
-        // 1. Accept the transport FIRST. Engine startup happens after the
-        //    handshake — otherwise the pipeline runs while we wait for
-        //    Android, the queue (capacity 8, drop-oldest) silently evicts
-        //    the encoder's natural first-frame IDR, and `wait_for_keyframe`
-        //    times out waiting for the next IDR (10s away at GOP=600).
-        let stream = transport.accept().await?;
+        // Accept FIRST: the engine starts after the handshake, so the
+        // encoder's first keyframe isn't evicted while we wait for Android.
+        let stream = match finish.unless(transport.accept()).await {
+            None => return Ok(()),
+            Some(r) => r.map_err(SessionError::Accept)?,
+        };
         let TransportStream {
-            mut reader,
-            mut writer,
+            reader,
+            writer,
             peer_label,
         } = stream;
+        notify(
+            &events,
+            SessionEvent::Connecting {
+                peer: peer_label.clone(),
+            },
+        )
+        .await;
 
-        if let Some(tx) = &events {
-            let _ = tx
-                .send(SessionEvent::Connecting {
-                    peer: peer_label.clone(),
-                })
-                .await;
+        let (out, writer_task) = Outbound::spawn(writer, session_start);
+        let link = Link {
+            out,
+            peer: peer_label,
+            events,
+            session_start,
+        };
+        let result = self.serve(&link, reader, &mut finish).await;
+
+        // Every way out says goodbye: over `adb reverse` the tablet doesn't
+        // see the PC close the socket, and would sit on a dead connection.
+        let Link { out, events, .. } = link;
+        out.goodbye();
+        drop(out);
+        let mut writer_task = writer_task;
+        if tokio::time::timeout(GOODBYE_TIMEOUT, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
         }
 
-        // 2. Handshake: read HELLO_ANDROID.
-        let (msg_id, payload) = read_frame(&mut reader).await?;
+        notify(
+            &events,
+            match &result {
+                Ok(()) => SessionEvent::Disconnected,
+                Err(e) => SessionEvent::Errored(format!("{e}")),
+            },
+        )
+        .await;
+        result
+    }
+
+    /// Everything after the connection is accepted: HELLO, then video and
+    /// input, or input only.
+    async fn serve(
+        self,
+        link: &Link,
+        mut reader: Box<dyn AsyncRead + Send + Unpin>,
+        finish: &mut Finish,
+    ) -> Result<(), SessionError> {
+        let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader));
+        let (msg_id, payload) = match finish.unless(hello).await {
+            None => return Ok(()),
+            Some(Err(_)) => return Err(SessionError::HelloTimeout(HELLO_TIMEOUT)),
+            Some(Ok(Err(penflow_protocol::ProtocolError::Io(e))))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                eprintln!("[session] {} closed before HELLO_ANDROID", link.peer);
+                return Ok(());
+            }
+            Some(Ok(r)) => r?,
+        };
         if msg_id != MSG_HELLO_ANDROID {
             return Err(SessionError::UnexpectedHandshakeMessage(msg_id));
         }
         let android = HelloAndroid::decode(&payload)?;
         eprintln!(
-            "[session] HELLO_ANDROID from {}: {}x{} pen_max_pressure={} caps=0b{:08b}",
-            peer_label,
+            "[session] HELLO_ANDROID from {}: {}x{} pen_max_pressure={} caps=0b{:08b} protocol={}{}",
+            link.peer,
             android.display_width,
             android.display_height,
             android.pen_max_pressure,
-            android.codec_caps
+            android.codec_caps,
+            android.protocol_version,
+            if self.cfg.screen_off { " (screen off)" } else { "" },
         );
 
-        // 3. Enable the Virtual Display Driver if we have one. Otherwise
-        //    fall through to capturing whatever monitor the operator
-        //    configured.
-        //
-        //    Order matters: enable VDD AFTER HELLO_ANDROID (so the
-        //    virtual monitor only exists while a client is actually
-        //    connected — design.md §16 / HANDOFF §4.6) and BEFORE engine
-        //    startup (the engine builder enumerates monitors and creates
-        //    its D3D11 context; the new VDD output must be visible to
-        //    DXGI by then).
-        let capture_monitor = if let Some(vdd) = self.cfg.vdd.as_mut() {
-            eprintln!(
-                "[session] enabling VDD device '{}' ({})",
-                vdd.friendly_name(),
-                vdd.instance_id()
-            );
-            let baseline_attached = snapshot_attached_monitor_keys()?;
-            vdd.enable()?;
-            // Windows + the VDD driver itself can take a couple of seconds
-            // to publish the new monitor through DXGI on a cold start (it
-            // re-reads vdd_settings.xml, calls IddCxMonitorArrival, and
-            // DisplayConfig attaches the new target to the desktop). 15 s is
-            // generous; if we hit this we genuinely have a driver/topology
-            // problem.
-            let instance_id = vdd.instance_id().to_string();
-            let mut virt = wait_for_virtual_monitor(
-                Duration::from_secs(15),
-                Some(&instance_id),
-                Some(&baseline_attached),
-            )
-            .await?;
-            eprintln!(
-                "[session] virtual monitor up: {} {}x{} on {} (adapter LUID 0x{:016x})",
-                virt.device_name, virt.width, virt.height, virt.adapter_name, virt.adapter_luid
-            );
+        if self.cfg.screen_off {
+            self.serve_input_only(link, reader, finish, android).await
+        } else {
+            self.serve_video(link, reader, finish, android).await
+        }
+    }
 
-            // Saved-topology override. SDC_TOPOLOGY_EXTEND replayed the
-            // last saved extend topology, which may pin a stale resolution
-            // (different from what vdd_settings.xml just published).
-            // Symptom on the dev rig: refresh-rate xml changes apply,
-            // resolution xml changes don't. Force the desired mode via
-            // ChangeDisplaySettingsExW(CDS_UPDATEREGISTRY) so subsequent
-            // enables read the correct mode from the saved topology too.
-            if let Some((target_w, target_h)) = self.cfg.vdd_target_resolution {
-                if virt.width as u32 != target_w || virt.height as u32 != target_h {
+    /// Video and input. The virtual display (if any) lives exactly as long
+    /// as this, and is released on a blocking thread after the engine.
+    async fn serve_video(
+        mut self,
+        link: &Link,
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        finish: &mut Finish,
+        android: HelloAndroid,
+    ) -> Result<(), SessionError> {
+        let mut vdd = self.cfg.vdd.take();
+        let result = self
+            .stream_video(link, reader, finish, android, &mut vdd)
+            .await;
+        if let Some(v) = vdd {
+            let _ = tokio::task::spawn_blocking(move || drop(v)).await;
+        }
+        result
+    }
+
+    /// Bring up the virtual display: enable it after HELLO_ANDROID (so it
+    /// only exists while a tablet is connected) and before the engine
+    /// enumerates displays.
+    async fn bring_up_vdd(
+        &self,
+        vdd: &mut Option<VddController>,
+    ) -> Result<MonitorInfo, SessionError> {
+        let mut v = vdd.take().expect("bring_up_vdd without a VDD");
+        eprintln!(
+            "[session] enabling VDD device '{}' ({})",
+            v.friendly_name(),
+            v.instance_id()
+        );
+        let instance_id = v.instance_id().to_string();
+        let (v, enabled) = tokio::task::spawn_blocking(move || {
+            let enabled = snapshot_attached_monitor_keys().and_then(|baseline| {
+                v.enable()?;
+                Ok(baseline)
+            });
+            (v, enabled)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("VDD enable: {e}")))?;
+        *vdd = Some(v);
+        let baseline_attached = enabled?;
+
+        // Windows and the driver can take a couple of seconds to publish
+        // the new monitor through DXGI on a cold start.
+        let mut virt = wait_for_virtual_monitor(
+            Duration::from_secs(15),
+            Some(&instance_id),
+            Some(&baseline_attached),
+        )
+        .await?;
+        eprintln!(
+            "[session] virtual monitor up: {} {}x{} on {} (adapter LUID 0x{:016x})",
+            virt.device_name, virt.width, virt.height, virt.adapter_name, virt.adapter_luid
+        );
+
+        // Windows replays the last saved extend topology, which can pin a
+        // stale resolution: force the configured mode when they differ.
+        if let Some((target_w, target_h)) = self.cfg.vdd_target_resolution {
+            if virt.width != target_w || virt.height != target_h {
+                eprintln!(
+                    "[session] VDD resolution mismatch — actual {}x{}, target {}x{}; forcing via ChangeDisplaySettingsEx",
+                    virt.width, virt.height, target_w, target_h
+                );
+                if let Err(e) =
+                    force_monitor_mode(&virt.device_name, target_w, target_h, self.cfg.fps)
+                {
                     eprintln!(
-                        "[session] VDD resolution mismatch — actual {}x{}, target {}x{}; forcing via ChangeDisplaySettingsEx",
-                        virt.width, virt.height, target_w, target_h
+                        "[session] force_monitor_mode failed: {e} — continuing at {}x{}",
+                        virt.width, virt.height
                     );
-                    if let Err(e) =
-                        force_monitor_mode(&virt.device_name, target_w, target_h, self.cfg.fps)
+                } else {
+                    match wait_for_virtual_monitor(
+                        Duration::from_secs(3),
+                        Some(&instance_id),
+                        Some(&baseline_attached),
+                    )
+                    .await
                     {
-                        eprintln!(
-                            "[session] force_monitor_mode failed: {e} — continuing at {}x{}",
-                            virt.width, virt.height
-                        );
-                    } else {
-                        // Re-poll DXGI for the now-applied dims so the engine
-                        // sees the right size. Reuse the same baseline /
-                        // instance filter; the monitor is still attached, we
-                        // just want refreshed width/height.
-                        match wait_for_virtual_monitor(
-                            Duration::from_secs(3),
-                            Some(&instance_id),
-                            Some(&baseline_attached),
-                        )
-                        .await
-                        {
-                            Ok(refreshed) => {
-                                eprintln!(
-                                    "[session] VDD resolution forced: {} {}x{}",
-                                    refreshed.device_name, refreshed.width, refreshed.height
-                                );
-                                virt = refreshed;
-                            }
-                            Err(e) => eprintln!(
-                                "[session] re-poll after force_monitor_mode failed: {e} — proceeding with stale dims {}x{}",
-                                virt.width, virt.height
-                            ),
+                        Ok(refreshed) => {
+                            eprintln!(
+                                "[session] VDD resolution forced: {} {}x{}",
+                                refreshed.device_name, refreshed.width, refreshed.height
+                            );
+                            virt = refreshed;
                         }
+                        Err(e) => eprintln!(
+                            "[session] re-poll after force_monitor_mode failed: {e} — proceeding with stale dims {}x{}",
+                            virt.width, virt.height
+                        ),
                     }
                 }
             }
+        }
 
-            // SetDisplayConfig(EXTEND) returns synchronously, but DXGI can
-            // take a short moment to settle the new desktop output. The
-            // engine re-enumerates below; this small pause avoids racing that
-            // refresh on freshly-attached VDD outputs.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            virt
+        // DXGI can take a moment to settle a freshly attached output.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(virt)
+    }
+
+    async fn stream_video(
+        &self,
+        link: &Link,
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        finish: &mut Finish,
+        android: HelloAndroid,
+        vdd: &mut Option<VddController>,
+    ) -> Result<(), SessionError> {
+        let capture_monitor = if vdd.is_some() {
+            match finish.unless(self.bring_up_vdd(vdd)).await {
+                None => return Ok(()),
+                Some(m) => m?,
+            }
         } else {
             self.cfg.monitor.clone()
         };
+        let mut engine = None;
+        let result = self
+            .stream(
+                link,
+                reader,
+                finish,
+                &android,
+                &capture_monitor,
+                &mut engine,
+            )
+            .await;
+        // Tell the tablet first: stopping the engine can take a moment.
+        link.out.goodbye();
+        if let Some(engine) = engine {
+            let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
+        }
+        result
+    }
 
-        // 4. NOW start the engine. HEVC's first encoded frame is necessarily
-        //    an IDR (no reference frames available), so we don't need an
-        //    explicit `request_idr()` — just take whatever comes off the
-        //    queue first.
-        //
-        //    `pts_epoch(session_start)`: the pipeline stamps every packet
-        //    with `(now - pts_epoch).as_nanos()`. The TimeSync responder
-        //    below stamps t2/t3 with `session_start.elapsed()`. Both must
-        //    use the same anchor — otherwise the Android HUD reads a
-        //    multi-second e2e (the gap between session_start and pipeline
-        //    init is the VDD enable + settle + engine bring-up time, ~2 s
-        //    on a cold start).
+    /// Start the engine on a blocking thread (trying routes can take
+    /// seconds). Packets are stamped against `session_start`, the clock the
+    /// time-sync replies use. `None`: the caller asked to finish; the
+    /// blocking start then completes on its own and drops the engine.
+    async fn start_engine(
+        &self,
+        link: &Link,
+        finish: &mut Finish,
+        monitor: &MonitorInfo,
+        android: &HelloAndroid,
+    ) -> Option<Result<Engine, SessionError>> {
         let codecs = codec_order(self.cfg.codec, android.codec_caps);
-        let engine_detail = format!(
+        let detail = format!(
             "{}x{}@{} {:?} {} Mbps on {} \"{}\" (adapter \"{}\", vendor 0x{:04X})",
-            capture_monitor.width,
-            capture_monitor.height,
+            monitor.width,
+            monitor.height,
             self.cfg.fps,
             codecs,
             self.cfg.bitrate_bps / 1_000_000,
-            capture_monitor.device_name,
-            if capture_monitor.looks_virtual {
+            monitor.device_name,
+            if monitor.looks_virtual {
                 "virtual"
             } else {
                 "monitor"
             },
-            capture_monitor.adapter_name,
-            capture_monitor.adapter_vendor_id,
+            monitor.adapter_name,
+            monitor.adapter_vendor_id,
         );
-        let engine = Engine::builder(capture_monitor)
+        let builder = Engine::builder(monitor.clone())
             .codecs(codecs)
             .bitrate_bps(self.cfg.bitrate_bps)
             .fps(self.cfg.fps)
-            .pts_epoch(session_start)
-            .start()
-            .map_err(|source| SessionError::EngineStart {
-                detail: engine_detail,
-                source,
-            })?;
+            .pts_epoch(link.session_start);
+        let joined = finish
+            .unless(tokio::task::spawn_blocking(move || builder.start()))
+            .await?;
+        Some(match joined {
+            Err(e) => Err(std::io::Error::other(format!("engine start: {e}")).into()),
+            Ok(started) => started.map_err(|source| SessionError::EngineStart { detail, source }),
+        })
+    }
 
-        // 5. Build the unified pen+touch injector and the input→output
-        //    coordinate transform. InputInjector::new sets
-        //    PER_MONITOR_AWARE_V2 process-wide so captured coords +
-        //    injection coords are both physical pixels (gate-2 §4.4b).
-        //    A single WinRT InputInjector instance handles both pen and
-        //    touch — agile object, safe to call from any tokio worker.
+    /// Stream until the tablet leaves, a write fails, the caller asks to
+    /// finish, or the engine fails and can't be restarted. `engine` holds
+    /// the running engine for the caller to stop.
+    ///
+    /// When the engine fails (display changed, capture lost, encoder or
+    /// worker died) and the client takes a new stream mid-session, the
+    /// engine is started again and the tablet gets a new `HELLO_PC` and
+    /// `VIDEO_CONFIG`; the connection, the input and the virtual display
+    /// carry on. Older clients ignore a second `VIDEO_CONFIG`; their session
+    /// ends and they reconnect.
+    async fn stream(
+        &self,
+        link: &Link,
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        finish: &mut Finish,
+        android: &HelloAndroid,
+        monitor: &MonitorInfo,
+        engine: &mut Option<Engine>,
+    ) -> Result<(), SessionError> {
+        let out = &link.out;
+        match self.start_engine(link, finish, monitor, android).await {
+            None => return Ok(()),
+            Some(e) => *engine = Some(e?),
+        }
+        // The injector sets PER_MONITOR_AWARE_V2 process-wide, so captured
+        // and injected coordinates are both physical pixels.
         let injector = Arc::new(Mutex::new(self.make_injector()?));
-        injector
-            .lock()
-            .await
-            .set_release_bindings_on_leave(android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE);
-        // Apply user-configured pen-button bindings (issue #6). The
-        // injector starts with `PenButtonProfile::default()` baked in;
-        // overwriting it here makes the saved settings.json bindings
-        // actually take effect on each session.
-        injector
-            .lock()
-            .await
-            .set_pen_profile(self.cfg.pen_profile.clone());
-        // The tablet shows the video as captured, so pen coordinates turn
-        // with the video's rotation. That is not always the output's
-        // rotation: the virtual display driver delivers a rotated desktop
-        // upright, and rotating the pen then put it 90 degrees off.
-        let rotation_deg = engine.frame_rotation_degrees();
-        let coords = AffineTransform::from_normalized_to_rect(
-            engine.monitor().desktop_coords.0,
-            engine.monitor().desktop_coords.1,
-            engine.monitor().width,
-            engine.monitor().height,
-            rotation_deg,
-        );
-
-        // 5. Wait for the first keyframe so we can derive csd-0. The engine
-        //    just started; first packet is the IDR. 5 s timeout absorbs DDA
-        //    cold-start (Sunshine reports first AcquireNextFrame can take
-        //    400-800 ms on hot reconfig).
-        let queue = engine.packet_queue();
-        let first_pkt = wait_for_keyframe(&queue, Duration::from_secs(5)).await?;
-        // Codec-specific parameter-set extraction:
-        //   H.264 csd-0 = SPS (NAL 7) + PPS (NAL 8)
-        //   HEVC  csd-0 = VPS (NAL 32) + SPS (NAL 33) + PPS (NAL 34)
-        let (csd0, codec_wire_id) = match engine.codec() {
-            Codec::H264 => (extract_h264_nals(&first_pkt.bytes, &[7, 8]), CODEC_H264),
-            Codec::Hevc => (
-                extract_hevc_nals(&first_pkt.bytes, &[32, 33, 34]),
-                CODEC_HEVC,
-            ),
-        };
-        if csd0.is_empty() {
-            // Defensive: a keyframe with no parameter sets is a violation
-            // of the encoder contract. Fail loudly so the operator knows.
-            return Err(SessionError::NoKeyframe(Duration::from_secs(3)));
+        {
+            let mut inj = injector.lock().await;
+            inj.set_release_bindings_on_leave(
+                android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
+            );
+            inj.set_pen_profile(self.cfg.pen_profile.clone());
         }
-
-        // 6. Send HELLO_PC + VIDEO_CONFIG + the first VIDEO_FRAME.
-        // The video's size, which on a rotated display is the mode's
-        // unrotated size, not the desktop rectangle.
-        let (video_w, video_h) = engine.frame_size();
-        let hello_pc = HelloPc {
-            protocol_version: 0,
-            width: video_w.min(u16::MAX as u32) as u16,
-            height: video_h.min(u16::MAX as u32) as u16,
-            codec: codec_wire_id,
-            bitrate_bps: self.cfg.bitrate_bps,
-            fps: self.cfg.fps.min(255) as u8,
-        };
-        write_frame(&mut writer, MSG_HELLO_PC, &hello_pc.encode()).await?;
-
-        // CLIENT_CONFIG ships right after HELLO_PC. The wire id 0x07 was
-        // unused in v0 clients, so any older client gracefully skips it
-        // (read_frame returns Ok and the dispatch loop's `_` arm drops
-        // unknown ids). New clients toggle the HUD based on bit 0.
-        let client_cfg = ClientConfig {
-            flags: if self.cfg.hud_enabled {
-                CLIENT_CFG_FLAG_HUD
-            } else {
-                0
-            },
-        };
-        write_frame(&mut writer, MSG_CLIENT_CONFIG, &client_cfg.encode()).await?;
-
-        write_frame(&mut writer, MSG_VIDEO_CONFIG, &csd0).await?;
-        let first_vf = VideoFrame {
-            pts_ns: first_pkt.pts_ns,
-            flags: FRAME_FLAG_KEYFRAME,
-            capture_us: None,
-            encode_us: None,
-            coded: first_pkt.bytes.clone(),
-        };
-        write_frame(&mut writer, MSG_VIDEO_FRAME, &first_vf.encode()).await?;
-        writer.flush().await?;
-
-        if let Some(tx) = &events {
-            let _ = tx
-                .send(SessionEvent::Connected {
-                    peer: peer_label.clone(),
-                    device_width: android.display_width,
-                    device_height: android.display_height,
-                })
-                .await;
-        }
-
-        // 7. Spawn the three pumps.
+        let can_restart = android.protocol_version >= CLIENT_PROTOCOL_STREAM_RESTART;
+        let mut restarts = Restarts::default();
         let stats = Arc::new(Stats::default());
-        let writer = Arc::new(Mutex::new(writer));
-        let stop = Arc::new(tokio::sync::Notify::new());
-
-        // IDR-request relay: read_loop signals here, run() owns the engine
-        // and calls request_idr() in response. Avoids needing to share &Engine
-        // across tasks.
         let (idr_tx, mut idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-
-        let mut frame_pump = tokio::spawn(frame_pump(
-            queue.clone(),
-            writer.clone(),
-            stats.clone(),
-            stop.clone(),
-            idr_tx.clone(),
-            self.cfg.motion_idr_threshold_bytes,
-            self.cfg.motion_idr_min_interval,
-        ));
-
-        let telemetry_pump = tokio::spawn(telemetry_pump(
-            writer.clone(),
-            stats.clone(),
-            queue.clone(),
-            stop.clone(),
-        ));
-
         let periodic_idr = self
             .cfg
             .idr_interval
@@ -696,174 +760,234 @@ impl Session {
                     }
                 })
             });
+        // Started with the first stream; runs across restarts.
+        let mut reader = Some(reader);
+        let mut dispatch: Option<tokio::task::JoinHandle<Result<(), SessionError>>> = None;
+        let mut coords_tx: Option<tokio::sync::watch::Sender<AffineTransform>> = None;
 
-        let vscreen = virtual_screen();
-        let trace = self.open_trace(
-            &android,
-            (
-                engine.monitor().desktop_coords.0,
-                engine.monitor().desktop_coords.1,
-                engine.monitor().width,
-                engine.monitor().height,
-                rotation_deg,
-            ),
-            vscreen,
-        );
-        let dispatch = tokio::spawn(read_loop(
-            reader,
-            writer.clone(),
-            injector.clone(),
-            coords,
-            vscreen,
-            trace,
-            idr_tx,
-            session_start,
-            self.cfg.disable_touch,
-        ));
+        let result = loop {
+            let running = engine.as_ref().expect("an engine is running");
+            let queue = running.packet_queue();
+            // The first packet is the keyframe that carries the parameter
+            // sets.
+            let first_pkt = match finish
+                .unless(wait_for_keyframe(&queue, Duration::from_secs(5)))
+                .await
+            {
+                None => break Ok(()),
+                Some(Err(e)) => break Err(e),
+                Some(Ok(p)) => p,
+            };
+            // H.264 csd-0 = SPS + PPS; HEVC csd-0 = VPS + SPS + PPS.
+            let (csd0, codec_wire_id) = match running.codec() {
+                Codec::H264 => (extract_h264_nals(&first_pkt.bytes, &[7, 8]), CODEC_H264),
+                Codec::Hevc => (
+                    extract_hevc_nals(&first_pkt.bytes, &[32, 33, 34]),
+                    CODEC_HEVC,
+                ),
+            };
+            if csd0.is_empty() {
+                // A keyframe without parameter sets breaks the encoder
+                // contract; fail loudly.
+                break Err(SessionError::NoKeyframe(Duration::from_secs(5)));
+            }
 
-        // 8. Wait for the read loop to finish, while servicing IDR requests.
-        // The optional `finish` arm lets the caller request a clean
-        // wrap-up (used by GUI Pause) — we abort the read task and fall
-        // through to the cleanup path below so MSG_PC_GOODBYE still
-        // goes out.
-        let mut dispatch = dispatch;
-        let mut finish_fut: Pin<Box<dyn Future<Output = ()> + Send>> = match finish {
-            Some(rx) => Box::pin(async move {
-                let _ = rx.await;
-            }),
-            None => Box::pin(std::future::pending()),
-        };
-        let mut pump_done = false;
-        let read_result: Result<(), SessionError> = loop {
-            tokio::select! {
-                // The video pump only ends early if the client went away
-                // (the read loop notices that too) or the engine died: then
-                // end the session with the engine's reason instead of
-                // keeping a frozen stream alive.
-                _ = &mut frame_pump, if !pump_done => {
-                    pump_done = true;
-                    if let Some(why) = engine.failure() {
-                        eprintln!("[session] engine stopped: {why}");
-                        dispatch.abort();
-                        let _ = (&mut dispatch).await;
-                        break Err(SessionError::EngineStopped(why));
+            // HELLO_PC (CLIENT_CONFIG on the first stream only),
+            // VIDEO_CONFIG and the first frame. The video's size is the
+            // mode's unrotated size on a rotated display.
+            let (video_w, video_h) = running.frame_size();
+            let hello_pc = HelloPc {
+                protocol_version: 0,
+                width: video_w.min(u16::MAX as u32) as u16,
+                height: video_h.min(u16::MAX as u32) as u16,
+                codec: codec_wire_id,
+                bitrate_bps: self.cfg.bitrate_bps,
+                fps: self.cfg.fps.min(255) as u8,
+            };
+            out.send(MSG_HELLO_PC, hello_pc.encode());
+            if dispatch.is_none() {
+                // Clients older than CLIENT_CONFIG skip the unknown id.
+                let flags = if self.cfg.hud_enabled {
+                    CLIENT_CFG_FLAG_HUD
+                } else {
+                    0
+                };
+                out.send(MSG_CLIENT_CONFIG, ClientConfig { flags }.encode());
+            }
+            out.send(MSG_VIDEO_CONFIG, csd0);
+            let first_vf = VideoFrame {
+                pts_ns: first_pkt.pts_ns,
+                flags: FRAME_FLAG_KEYFRAME,
+                capture_us: None,
+                encode_us: None,
+                coded: first_pkt.bytes,
+            };
+            out.send(MSG_VIDEO_FRAME, first_vf.encode());
+
+            // The tablet shows the video as captured, so pen coordinates
+            // turn with the video's rotation. That is not always the
+            // output's rotation: the virtual display driver delivers a
+            // rotated desktop upright.
+            let m = running.monitor();
+            let target = (
+                m.desktop_coords.0,
+                m.desktop_coords.1,
+                m.width,
+                m.height,
+                running.frame_rotation_degrees(),
+            );
+            let coords = AffineTransform::from_normalized_to_rect(
+                target.0, target.1, target.2, target.3, target.4,
+            );
+            match (&coords_tx, reader.take()) {
+                (Some(tx), _) => {
+                    let _ = tx.send(coords);
+                }
+                (None, Some(reader)) => {
+                    notify(
+                        &link.events,
+                        SessionEvent::Connected {
+                            peer: link.peer.clone(),
+                            device_width: android.display_width,
+                            device_height: android.display_height,
+                        },
+                    )
+                    .await;
+                    let (tx, rx) = tokio::sync::watch::channel(coords);
+                    coords_tx = Some(tx);
+                    let vscreen = virtual_screen();
+                    dispatch = Some(tokio::spawn(read_loop(
+                        reader,
+                        out.clone(),
+                        injector.clone(),
+                        rx,
+                        vscreen,
+                        self.open_trace(android, target, vscreen),
+                        idr_tx.clone(),
+                        link.session_start,
+                        self.cfg.disable_touch,
+                    )));
+                }
+                (None, None) => unreachable!("the reader is taken with the first stream"),
+            }
+
+            // This stream's pumps.
+            let stop = Arc::new(tokio::sync::Notify::new());
+            let mut frame_pump = tokio::spawn(frame_pump(
+                queue.clone(),
+                out.clone(),
+                stats.clone(),
+                stop.clone(),
+                idr_tx.clone(),
+                self.cfg.motion_idr_threshold_bytes,
+                self.cfg.motion_idr_min_interval,
+            ));
+            let mut telemetry_pump = tokio::spawn(telemetry_pump(
+                out.clone(),
+                stats.clone(),
+                queue.clone(),
+                stop.clone(),
+            ));
+            let read = dispatch.as_mut().expect("the read loop runs");
+            let mut pump_done = false;
+            // `Err(why)`: the engine failed.
+            let end: Result<Result<(), SessionError>, String> = loop {
+                tokio::select! {
+                    // The video pump only ends early when the engine died.
+                    _ = &mut frame_pump, if !pump_done => {
+                        pump_done = true;
+                        if let Some(why) = running.failure() {
+                            break Err(why);
+                        }
+                    }
+                    r = &mut *read => break Ok(r.unwrap_or_else(|join_err| {
+                        Err(SessionError::Io(std::io::Error::other(format!(
+                            "read_loop join: {join_err}"
+                        ))))
+                    })),
+                    _ = out.closed() => {
+                        break Ok(Err(out.take_error().unwrap_or_else(|| {
+                            SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
+                        })));
+                    }
+                    Some(()) = idr_rx.recv() => running.request_idr(),
+                    _ = finish.wait() => {
+                        eprintln!("[session] finish signal — ending the session");
+                        break Ok(Ok(()));
                     }
                 }
-                r = &mut dispatch => match r {
-                    Ok(inner) => break inner,
-                    Err(join_err) => {
-                        break Err(SessionError::Io(std::io::Error::other(
-                            format!("read_loop join: {join_err}")
-                        )));
-                    }
-                },
-                Some(()) = idr_rx.recv() => {
-                    engine.request_idr();
+            };
+            stop.notify_waiters();
+            for pump in [&mut frame_pump, &mut telemetry_pump] {
+                if pump.is_finished() {
+                    continue;
                 }
-                _ = &mut finish_fut => {
-                    eprintln!("[session] finish signal — aborting read loop, sending MSG_PC_GOODBYE");
-                    dispatch.abort();
-                    // Wait for the task to be gone so its injector handle is
-                    // dropped before teardown continues (deterministic
-                    // release of held input, before the engine / VDD stop).
-                    let _ = (&mut dispatch).await;
-                    break Ok(());
+                if tokio::time::timeout(Duration::from_millis(500), &mut *pump)
+                    .await
+                    .is_err()
+                {
+                    pump.abort();
+                }
+            }
+            match end {
+                Ok(r) => break r,
+                Err(why) if !can_restart => {
+                    eprintln!("[session] engine stopped: {why}");
+                    break Err(SessionError::EngineStopped(why));
+                }
+                Err(why) if !restarts.allow() => {
+                    eprintln!(
+                        "[session] engine stopped: {why}; {MAX_RESTARTS} restarts in {RESTART_WINDOW:?} already, giving up"
+                    );
+                    break Err(SessionError::EngineStopped(why));
+                }
+                Err(why) => {
+                    eprintln!("[session] engine stopped: {why}; starting a new stream");
+                    if let Some(old) = engine.take() {
+                        let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+                    }
+                    match self.start_engine(link, finish, monitor, android).await {
+                        None => break Ok(()),
+                        Some(Err(e)) => break Err(e),
+                        Some(Ok(e)) => *engine = Some(e),
+                    }
                 }
             }
         };
 
+        // Stop the read loop before the injector goes: its Drop releases
+        // held keys and buttons and lifts the pen while the target monitor
+        // still exists. (A finished task must not be awaited again.)
+        if let Some(mut read) = dispatch {
+            if !read.is_finished() {
+                read.abort();
+                let _ = (&mut read).await;
+            }
+        }
         if let Some(task) = periodic_idr {
             task.abort();
         }
-        // Last handle to the injector: its Drop releases any held keys /
-        // buttons and lifts the pen while the target monitor still exists.
         drop(injector);
-        stop.notify_waiters();
-        if !pump_done
-            && tokio::time::timeout(Duration::from_millis(500), &mut frame_pump)
-                .await
-                .is_err()
-        {
-            frame_pump.abort();
-        }
-        let mut telemetry_pump = telemetry_pump;
-        if tokio::time::timeout(Duration::from_millis(500), &mut telemetry_pump)
-            .await
-            .is_err()
-        {
-            telemetry_pump.abort();
-        }
-
-        // 9. Send PC_GOODBYE so the Android side logs a clean shutdown.
-        {
-            let mut w = writer.lock().await;
-            let _ = write_frame(&mut *w, MSG_PC_GOODBYE, &[]).await;
-            let _ = w.flush().await;
-        }
-        let _ = engine.stop();
-        // VddController's Drop runs Disable-PnpDevice via the elevated
-        // helper after this scope exits. Windows clears the extend
-        // topology automatically when the VDD output disappears, so
-        // we don't need to call SetDisplayConfig ourselves on the way
-        // out.
-
-        if let Some(tx) = &events {
-            match &read_result {
-                Ok(()) => {
-                    let _ = tx.send(SessionEvent::Disconnected).await;
-                }
-                Err(e) => {
-                    let _ = tx.send(SessionEvent::Errored(format!("{e}"))).await;
-                }
-            }
-        }
-        read_result
+        result
     }
 
-    /// Screen-off variant of `run`: handshake through `MSG_CLIENT_CONFIG`
-    /// then only the input read loop — no engine, no video / telemetry
-    /// pumps.
-    async fn run_screen_off(
+    /// Screen-off mode: the handshake through `CLIENT_CONFIG`, then input
+    /// only. No engine, no video or telemetry.
+    async fn serve_input_only(
         self,
-        transport: Arc<dyn Transport>,
-        events: Option<tokio::sync::mpsc::Sender<SessionEvent>>,
-        finish: Option<tokio::sync::oneshot::Receiver<()>>,
+        link: &Link,
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        finish: &mut Finish,
+        android: HelloAndroid,
     ) -> Result<(), SessionError> {
         debug_assert!(
             self.cfg.vdd.is_none(),
             "screen_off + VDD configured — service.rs should have gated this"
         );
+        let out = &link.out;
 
-        let session_start = Instant::now();
-
-        let stream = transport.accept().await?;
-        let TransportStream {
-            mut reader,
-            mut writer,
-            peer_label,
-        } = stream;
-
-        if let Some(tx) = &events {
-            let _ = tx
-                .send(SessionEvent::Connecting {
-                    peer: peer_label.clone(),
-                })
-                .await;
-        }
-
-        let (msg_id, payload) = read_frame(&mut reader).await?;
-        if msg_id != MSG_HELLO_ANDROID {
-            return Err(SessionError::UnexpectedHandshakeMessage(msg_id));
-        }
-        let android = HelloAndroid::decode(&payload)?;
-        eprintln!(
-            "[session] HELLO_ANDROID (screen_off) from {}: tablet {}x{} pen_max_pressure={}",
-            peer_label, android.display_width, android.display_height, android.pen_max_pressure,
-        );
-
-        // `InputInjector::new` sets PER_MONITOR_AWARE_V2 process-wide.
-        // We must build it before re-enumerating monitors, otherwise
-        // DXGI reports DIPs on scaled displays.
+        // The injector sets PER_MONITOR_AWARE_V2 process-wide; build it
+        // before re-enumerating, or DXGI reports DIPs on scaled displays.
         let injector = Arc::new(Mutex::new(self.make_injector()?));
         {
             let mut inj = injector.lock().await;
@@ -872,9 +996,6 @@ impl Session {
                 android.protocol_version >= CLIENT_PROTOCOL_REAL_LEAVE,
             );
         }
-
-        // Re-enumerate now that DPI awareness is set. Match by LUID +
-        // device_name; fall back to cached info on error.
         let monitor = match Engine::list_monitors() {
             Ok(mons) => mons
                 .into_iter()
@@ -894,116 +1015,127 @@ impl Session {
             "[session] screen_off — capture+encode SKIPPED; pen targets {} ({}x{} at {:?})",
             monitor.device_name, monitor.width, monitor.height, monitor.desktop_coords,
         );
-
         let rotation_deg: u32 = match monitor.rotation {
             2 => 90,
             3 => 180,
             4 => 270,
             _ => 0,
         };
-        let coords = AffineTransform::from_normalized_to_rect(
+        let target = (
             monitor.desktop_coords.0,
             monitor.desktop_coords.1,
             monitor.width,
             monitor.height,
             rotation_deg,
         );
+        let coords = AffineTransform::from_normalized_to_rect(
+            target.0, target.1, target.2, target.3, target.4,
+        );
 
-        let codec_wire_id = match self.cfg.codec {
-            Codec::H264 => CODEC_H264,
-            Codec::Hevc => CODEC_HEVC,
-        };
         let hello_pc = HelloPc {
             protocol_version: 0,
             width: monitor.width.min(u16::MAX as u32) as u16,
             height: monitor.height.min(u16::MAX as u32) as u16,
-            codec: codec_wire_id,
+            codec: match self.cfg.codec {
+                Codec::H264 => CODEC_H264,
+                Codec::Hevc => CODEC_HEVC,
+            },
             bitrate_bps: self.cfg.bitrate_bps,
             fps: self.cfg.fps.min(255) as u8,
         };
-        write_frame(&mut writer, MSG_HELLO_PC, &hello_pc.encode()).await?;
-
+        out.send(MSG_HELLO_PC, hello_pc.encode());
         let mut cfg_flags = CLIENT_CFG_FLAG_SCREEN_OFF;
         if self.cfg.hud_enabled {
             cfg_flags |= CLIENT_CFG_FLAG_HUD;
         }
-        let client_cfg = ClientConfig { flags: cfg_flags };
-        write_frame(&mut writer, MSG_CLIENT_CONFIG, &client_cfg.encode()).await?;
-        writer.flush().await?;
-
-        if let Some(tx) = &events {
-            let _ = tx
-                .send(SessionEvent::Connected {
-                    peer: peer_label.clone(),
-                    device_width: android.display_width,
-                    device_height: android.display_height,
-                })
-                .await;
-        }
-
-        let writer = Arc::new(Mutex::new(writer));
-        // read_loop wants an idr sender; with no engine we just drop the rx.
-        let (idr_tx, _idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-
-        // `select!` between the read loop and `finish`: whichever
-        // completes first wins, the other is dropped. Both paths fall
-        // through to the MSG_PC_GOODBYE write below. Routing `finish`
-        // through here (instead of letting the caller drop the whole
-        // future on Pause) is what keeps that write reachable.
-        let vscreen = virtual_screen();
-        let trace = self.open_trace(
-            &android,
-            (
-                monitor.desktop_coords.0,
-                monitor.desktop_coords.1,
-                monitor.width,
-                monitor.height,
-                rotation_deg,
-            ),
-            vscreen,
+        out.send(
+            MSG_CLIENT_CONFIG,
+            ClientConfig { flags: cfg_flags }.encode(),
         );
-        let read_future = read_loop(
+
+        notify(
+            &link.events,
+            SessionEvent::Connected {
+                peer: link.peer.clone(),
+                device_width: android.display_width,
+                device_height: android.display_height,
+            },
+        )
+        .await;
+
+        // No engine: IDR requests go nowhere.
+        let (idr_tx, _idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let vscreen = virtual_screen();
+        let trace = self.open_trace(&android, target, vscreen);
+        let read = read_loop(
             reader,
-            writer.clone(),
+            out.clone(),
             injector,
-            coords,
+            tokio::sync::watch::channel(coords).1,
             vscreen,
             trace,
             idr_tx,
-            session_start,
+            link.session_start,
             self.cfg.disable_touch,
         );
-        let finish_fut: Pin<Box<dyn Future<Output = ()> + Send>> = match finish {
-            Some(rx) => Box::pin(async move {
-                let _ = rx.await;
-            }),
-            None => Box::pin(std::future::pending()),
-        };
-        let read_result = tokio::select! {
-            r = read_future => r,
-            _ = finish_fut => {
-                eprintln!("[session] finish signal (screen_off) — sending MSG_PC_GOODBYE");
+        tokio::select! {
+            r = read => r,
+            _ = out.closed() => Err(out.take_error().unwrap_or_else(|| {
+                SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
+            })),
+            _ = finish.wait() => {
+                eprintln!("[session] finish signal (screen_off) — ending the session");
                 Ok(())
             }
-        };
-
-        {
-            let mut w = writer.lock().await;
-            let _ = write_frame(&mut *w, MSG_PC_GOODBYE, &[]).await;
-            let _ = w.flush().await;
         }
+    }
+}
 
-        if let Some(tx) = &events {
-            match &read_result {
-                Ok(()) => {
-                    let _ = tx.send(SessionEvent::Disconnected).await;
-                }
-                Err(e) => {
-                    let _ = tx.send(SessionEvent::Errored(format!("{e}"))).await;
-                }
+/// What every stage of a connected session shares.
+struct Link {
+    out: Outbound,
+    peer: String,
+    events: Option<tokio::sync::mpsc::Sender<SessionEvent>>,
+    session_start: Instant,
+}
+
+async fn notify(events: &Option<tokio::sync::mpsc::Sender<SessionEvent>>, ev: SessionEvent) {
+    if let Some(tx) = events {
+        let _ = tx.send(ev).await;
+    }
+}
+
+/// The caller's request to wrap up (GUI Pause). Waiting is cancel-safe and
+/// stays finished once it fired. A dropped sender counts as a request.
+struct Finish {
+    rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    done: bool,
+}
+
+impl Finish {
+    fn new(rx: Option<tokio::sync::oneshot::Receiver<()>>) -> Self {
+        Self { rx, done: false }
+    }
+
+    async fn wait(&mut self) {
+        if self.done {
+            return;
+        }
+        match self.rx.as_mut() {
+            Some(rx) => {
+                let _ = rx.await;
+                self.done = true;
             }
+            None => std::future::pending().await,
         }
-        read_result
+    }
+
+    /// Run one step unless the caller asks to finish first (`None`).
+    async fn unless<T>(&mut self, step: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            r = step => Some(r),
+            _ = self.wait() => None,
+        }
     }
 }
 
@@ -1065,7 +1197,7 @@ async fn wait_for_keyframe(
 
 async fn frame_pump(
     queue: Arc<penflow_core::packet_queue::PacketQueue<EncodedPacket>>,
-    writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
+    out: Outbound,
     stats: Arc<Stats>,
     stop: Arc<tokio::sync::Notify>,
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
@@ -1135,14 +1267,9 @@ async fn frame_pump(
                     encode_us,
                     coded: pkt.bytes,
                 };
-                let bytes = encode_frame(MSG_VIDEO_FRAME, &vf.encode());
-                let mut w = writer.lock().await;
-                if let Err(e) = w.write_all(&bytes).await {
-                    eprintln!("[frame_pump] write failed: {e}");
-                    return;
-                }
-                if let Err(e) = w.flush().await {
-                    eprintln!("[frame_pump] flush failed: {e}");
+                // Waits while the previous frame is still being written;
+                // meanwhile the packet queue drops and we resync above.
+                if !out.video(encode_frame(MSG_VIDEO_FRAME, &vf.encode())).await {
                     return;
                 }
                 if let Some(threshold) = motion_idr_threshold_bytes {
@@ -1170,7 +1297,7 @@ async fn frame_pump(
 }
 
 async fn telemetry_pump(
-    writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
+    out: Outbound,
     stats: Arc<Stats>,
     queue: Arc<penflow_core::packet_queue::PacketQueue<EncodedPacket>>,
     stop: Arc<tokio::sync::Notify>,
@@ -1197,10 +1324,7 @@ async fn telemetry_pump(
                     encode_us_p99,
                     queue_depth: depth,
                 };
-                let bytes = encode_frame(MSG_TELEMETRY, &t.encode());
-                let mut w = writer.lock().await;
-                if w.write_all(&bytes).await.is_err() { return; }
-                if w.flush().await.is_err() { return; }
+                out.send(MSG_TELEMETRY, t.encode());
             }
         }
     }
@@ -1296,9 +1420,9 @@ pub fn touch_points_from_event(te: &TouchEvent, coords: &AffineTransform) -> Vec
 #[allow(clippy::too_many_arguments)]
 async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
-    writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
+    out: Outbound,
     injector: Arc<Mutex<InputInjector>>,
-    coords: AffineTransform,
+    coords: tokio::sync::watch::Receiver<AffineTransform>,
     vscreen: (i32, i32, u32, u32),
     mut trace: Option<TraceWriter>,
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
@@ -1308,9 +1432,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // Frames are read on their own task: `read_frame` is not cancel-safe, so
     // it can't sit in a `select!` next to the leave-filter timer.
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(256);
+    // The tablet sends a time-sync request every second, so a silent
+    // connection is a dead one.
     let reader_task = tokio::spawn(async move {
         loop {
-            let r = read_frame(&mut reader).await;
+            let r = match tokio::time::timeout(READ_IDLE_TIMEOUT, read_frame(&mut reader)).await {
+                Ok(r) => r.map_err(SessionError::from),
+                Err(_) => Err(SessionError::ReadIdle(READ_IDLE_TIMEOUT)),
+            };
             let end = r.is_err();
             if frame_tx.send(r).await.is_err() || end {
                 break;
@@ -1329,6 +1458,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // Test-only switch: reproduce the pre-filter behaviour (A/B runs).
     let filter_leaves = std::env::var("PENFLOW_DISABLE_LEAVE_FILTER").as_deref() != Ok("1");
     loop {
+        // A new stream after an engine restart can move or turn the target.
+        let coords = *coords.borrow();
         let deadline = leave_filter.deadline();
         let next = tokio::select! {
             r = frame_rx.recv() => r,
@@ -1343,7 +1474,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
         };
         let (msg_id, payload) = match next {
             Some(Ok(v)) => v,
-            Some(Err(penflow_protocol::ProtocolError::Io(e)))
+            Some(Err(SessionError::Protocol(penflow_protocol::ProtocolError::Io(e))))
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
@@ -1352,7 +1483,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
                 return Ok(());
             }
-            Some(Err(e)) => return Err(e.into()),
+            Some(Err(e)) => {
+                flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
+                return Err(e);
+            }
             None => {
                 flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
                 return Ok(());
@@ -1397,22 +1531,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             }
             MSG_TIME_SYNC_REQ => {
                 let req = TimeSyncReq::decode(&payload)?;
-                let pc_t2_ns = session_start.elapsed().as_nanos() as i64;
-                // Measure t3 immediately before write so it's tighter.
-                let pc_t3_ns = session_start.elapsed().as_nanos() as i64;
-                let resp = TimeSyncResp {
-                    android_t1_ns: req.android_t1_ns,
-                    pc_t2_ns,
-                    pc_t3_ns,
-                };
-                let mut w = writer.lock().await;
-                if write_frame(&mut *w, MSG_TIME_SYNC_RESP, &resp.encode())
-                    .await
-                    .is_err()
-                {
-                    return Ok(());
-                }
-                let _ = w.flush().await;
+                out.time_sync(req.android_t1_ns, session_start.elapsed().as_nanos() as i64);
             }
             MSG_REQUEST_IDR => {
                 // Forward to run() which holds the engine.
@@ -1448,18 +1567,30 @@ mod tests {
 
     use super::*;
 
+    /// A restart loop ends: the fourth failure within a minute is final.
+    #[test]
+    fn restarts_are_limited_per_minute() {
+        let mut r = Restarts::default();
+        assert!((0..MAX_RESTARTS).all(|_| r.allow()));
+        assert!(!r.allow());
+        // Restarts older than the window no longer count.
+        for t in r.0.iter_mut() {
+            *t -= RESTART_WINDOW + Duration::from_secs(1);
+        }
+        assert!(r.allow());
+    }
+
     /// A closed packet queue (engine stopped or died) must end the video
     /// pump promptly; it used to spin on empty pops forever, so a dead
     /// capture thread looked like a frozen but "connected" session.
     #[tokio::test]
     async fn frame_pump_exits_when_queue_closes() {
         let queue = penflow_core::packet_queue::PacketQueue::<EncodedPacket>::new(4);
-        let writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>> =
-            Arc::new(Mutex::new(Box::new(tokio::io::sink())));
+        let (out, _writer) = Outbound::spawn(Box::new(tokio::io::sink()), Instant::now());
         let (idr_tx, _idr_rx) = tokio::sync::mpsc::unbounded_channel();
         let pump = tokio::spawn(frame_pump(
             queue.clone(),
-            writer,
+            out,
             Arc::new(Stats::default()),
             Arc::new(tokio::sync::Notify::new()),
             idr_tx,
@@ -1509,12 +1640,11 @@ mod tests {
         queue.push(packet(3, false));
         queue.push(packet(4, false));
         let (client, mut server) = tokio::io::duplex(1 << 16);
-        let writer: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>> =
-            Arc::new(Mutex::new(Box::new(client)));
+        let (out, writer) = Outbound::spawn(Box::new(client), Instant::now());
         let (idr_tx, mut idr_rx) = tokio::sync::mpsc::unbounded_channel();
         let pump = tokio::spawn(frame_pump(
             queue.clone(),
-            writer,
+            out,
             Arc::new(Stats::default()),
             Arc::new(tokio::sync::Notify::new()),
             idr_tx,
@@ -1533,6 +1663,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // The pump held the last handle: the writer ends once it drains.
+        writer.await.unwrap();
         let mut buf = Vec::new();
         tokio::io::AsyncReadExt::read_to_end(&mut server, &mut buf)
             .await

@@ -208,7 +208,10 @@ class PenflowClient(
                         // 1 = our pen LEAVE is a real proximity exit (the
                         // HOVER_EXIT before each touch-down is filtered), so
                         // the PC may release held barrel bindings on leave.
-                        protocolVersion = 1,
+                        // 2 = we also take a new stream mid-session
+                        // (HELLO_PC + VIDEO_CONFIG again), so the PC can
+                        // restart capture without dropping the connection.
+                        protocolVersion = 2,
                         displayWidth = deviceCaps.displayWidth,
                         displayHeight = deviceCaps.displayHeight,
                         penMaxPressure = deviceCaps.penMaxPressure,
@@ -310,6 +313,36 @@ class PenflowClient(
                 rJob.join()
     }
 
+    /** The PC restarted capture (the display changed, or capture or the
+     *  encoder failed) and sends a new stream on the same connection:
+     *  replace the decoder. A keyframe follows the config. */
+    private fun startNewStream(hello: Protocol.HelloPc?, csd0: ByteArray) {
+        val old = videoParams ?: run {
+            Log.w(TAG, "VIDEO_CONFIG in a screen-off session; ignoring")
+            return
+        }
+        val params = VideoParams(
+            hello?.width ?: old.width, hello?.height ?: old.height,
+            hello?.fps ?: old.fps, hello?.codec ?: old.codec, csd0, old.out,
+        )
+        Log.i(TAG, "new stream ${params.width}x${params.height}@${params.fps} codec=${params.codec}")
+        videoParams = params
+        synchronized(decoderLock) {
+            decoder?.stop()
+            decoder = null
+            val surface = surfaceProvider()
+            if (surface != null && surface.isValid) {
+                decoder = try {
+                    makeDecoder(params, surface)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "starting the decoder for the new stream failed: $t")
+                    null
+                }
+            }
+        }
+        onState(State.Connected(params.width, params.height, params.fps))
+    }
+
     private suspend fun waitForSurface(): Surface? {
         // Spin until the SurfaceView has produced a surface. This usually
         // resolves in a few frames; the activity creates it eagerly. None
@@ -395,6 +428,9 @@ class PenflowClient(
     }
 
     private suspend fun readLoop(input: DataInputStream) {
+        // A HELLO_PC after the handshake announces a new stream; its
+        // VIDEO_CONFIG follows.
+        var nextStream: Protocol.HelloPc? = null
         while (true) {
             val (type, payload) = Protocol.recvMsg(input)
             when (type) {
@@ -439,8 +475,13 @@ class PenflowClient(
                     val resp = Protocol.decodeTimeSyncResp(payload)
                     timeSync.observe(resp.androidT1Ns, resp.pcT2Ns, resp.pcT3Ns, t4)
                 }
+                Protocol.MSG_HELLO_PC -> {
+                    nextStream = Protocol.decodeHelloPc(payload)
+                }
                 Protocol.MSG_VIDEO_CONFIG -> {
-                    Log.w(TAG, "VIDEO_CONFIG mid-stream not yet handled (${payload.size} bytes)")
+                    val hello = nextStream
+                    nextStream = null
+                    startNewStream(hello, payload)
                 }
                 Protocol.MSG_PC_GOODBYE -> {
                     Log.i(TAG, "PC sent goodbye")

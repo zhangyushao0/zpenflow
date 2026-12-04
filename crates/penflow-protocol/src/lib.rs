@@ -23,6 +23,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// server must not treat their leave as "all barrel buttons released".
 pub const CLIENT_PROTOCOL_REAL_LEAVE: u8 = 1;
 
+/// `HELLO_ANDROID.protocol_version` from clients that take a new stream
+/// within a session: `HELLO_PC` and `VIDEO_CONFIG` again, then a keyframe.
+/// The PC sends one after restarting capture (display changed, capture
+/// lost, encoder failed). Older clients ignore a second `VIDEO_CONFIG`, so
+/// their session ends instead and they reconnect.
+pub const CLIENT_PROTOCOL_STREAM_RESTART: u8 = 2;
+
 /// Server → client: handshake reply with negotiated stream parameters.
 pub const MSG_HELLO_PC: u8 = 0x01;
 /// Server → client: codec-specific decoder configuration (csd-0).

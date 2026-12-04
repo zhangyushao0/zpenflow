@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 
 use penflow_core::inject::binding::{Binding as CoreBinding, MouseButtonKind, PenButtonProfile};
 use penflow_core::Engine;
-use penflow_server::{Session, SessionConfig, SessionEvent, VddController};
+use penflow_server::{Session, SessionConfig, SessionError, SessionEvent, VddController};
 use penflow_transport::adb::AdbLocalAbstractTransport;
 use penflow_transport::Transport;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -120,7 +120,8 @@ impl Service {
     pub async fn start(self: &Arc<Self>) {
         let _lifecycle = self.lifecycle.lock().await;
         let mut inner = self.inner.lock().await;
-        if inner.task.is_some() {
+        // A loop that ended on its own (a panic) doesn't block a restart.
+        if inner.task.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -173,59 +174,62 @@ impl Service {
     async fn run_accept_loop(self: Arc<Self>, mut cancel: tokio::sync::oneshot::Receiver<()>) {
         eprintln!("[service] accept loop started");
         let mut retry = RetryPolicy::default();
+        // One transport for as long as the service runs: the reverse tunnel
+        // and its device watcher stay up between sessions. Opened again only
+        // when accepting fails.
+        let mut transport: Option<Arc<dyn Transport>> = None;
+        let shut = |t: Option<Arc<dyn Transport>>| async move {
+            if let Some(t) = t {
+                let _ = tokio::time::timeout(Duration::from_secs(2), t.shutdown()).await;
+            }
+        };
         loop {
             if cancel.try_recv().is_ok() {
                 eprintln!("[service] cancel received, exiting");
+                shut(transport).await;
                 return;
             }
 
-            // Preparing → bind() does the slow work (start-server +
-            // reverse). We emit Listening only AFTER bind succeeds, so
-            // the UI label genuinely reflects "ready for a tablet to
-            // connect" rather than "we *would* be ready, but we're
-            // still waiting on adb.exe".
-            self.emit(ServiceState::Preparing).await;
-            let adb_path = bundled_or_path_adb();
-            eprintln!("[service] preparing — adb at '{adb_path}'");
-
-            let transport: Arc<dyn Transport> =
-                match AdbLocalAbstractTransport::bind_with_adb("penflow", adb_path).await {
-                    Ok(t) => {
-                        eprintln!("[service] adb reverse OK; bound port={}", t.bound_port());
-                        self.emit(ServiceState::Listening).await;
-                        Arc::new(t)
-                    }
-                    Err(e) => {
-                        let full = format!("adb reverse failed: {e}");
-                        eprintln!("[service] {full}");
-                        // Also append to a debug log under %APPDATA% so the
-                        // FULL stderr survives release builds (where the
-                        // GUI has no console attached) and survives the
-                        // UI's truncation of the error badge — which only
-                        // shows the first ~80 chars and clips real
-                        // diagnostic detail like "Shim: Could not start
-                        // the executable" with an ellipsis.
-                        log_diagnostic(&full);
-                        // "adb not on PATH" can never be fixed by retrying —
-                        // back off hard so we're not respawning adb 30× a
-                        // minute and (pre-CREATE_NO_WINDOW fix) flashing
-                        // a console window each time. Other errors
-                        // (transient daemon hiccup, USB unplug) get a
-                        // shorter retry.
-                        let missing_binary = e.kind() == std::io::ErrorKind::NotFound
-                            || e.to_string().contains("Is adb on PATH?");
-                        let backoff = if missing_binary {
-                            Duration::from_secs(30)
-                        } else {
-                            Duration::from_secs(5)
-                        };
-                        self.emit(ServiceState::Error { message: full }).await;
-                        tokio::select! {
-                            _ = tokio::time::sleep(backoff) => continue,
-                            _ = &mut cancel => return,
+            let current = match &transport {
+                Some(t) => Arc::clone(t),
+                None => {
+                    // Preparing until bind() is done (start-server + reverse
+                    // can take a while on a fresh install), so Listening
+                    // really means "ready for a tablet".
+                    self.emit(ServiceState::Preparing).await;
+                    let adb_path = bundled_or_path_adb();
+                    eprintln!("[service] preparing — adb at '{adb_path}'");
+                    match AdbLocalAbstractTransport::bind_with_adb("penflow", adb_path).await {
+                        Ok(t) => {
+                            eprintln!("[service] adb reverse OK; bound port={}", t.bound_port());
+                            let t: Arc<dyn Transport> = Arc::new(t);
+                            transport = Some(Arc::clone(&t));
+                            t
+                        }
+                        Err(e) => {
+                            let full = format!("adb reverse failed: {e}");
+                            eprintln!("[service] {full}");
+                            // The full text goes to the log file: the GUI
+                            // badge truncates it.
+                            log_diagnostic(&full);
+                            // A missing adb is never fixed by retrying soon.
+                            let missing_binary = e.kind() == std::io::ErrorKind::NotFound
+                                || e.to_string().contains("Is adb on PATH?");
+                            let backoff = if missing_binary {
+                                Duration::from_secs(30)
+                            } else {
+                                Duration::from_secs(5)
+                            };
+                            self.emit(ServiceState::Error { message: full }).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(backoff) => continue,
+                                _ = &mut cancel => return,
+                            }
                         }
                     }
-                };
+                }
+            };
+            self.emit(ServiceState::Listening).await;
 
             eprintln!("[service] building session config (VDD detect…)");
             let cfg = build_session_config(&self.settings);
@@ -248,81 +252,61 @@ impl Service {
             });
 
             eprintln!("[service] running session (waiting for android client)");
-            // Channel for forwarding this loop's `cancel` parameter into
-            // the session as `finish`. Needed because `adb reverse`
-            // doesn't propagate FIN — without it Android stays stuck on
-            // a dead socket after stop().
+            // Pause reaches the session as `finish`: it wraps up at any
+            // stage and says goodbye to the tablet.
             let (session_finish_tx, session_finish_rx) = tokio::sync::oneshot::channel::<()>();
             let run_started = std::time::Instant::now();
             // Set when the session ends with an error; reported after the
             // retry pause is known.
             let mut failure: Option<String> = None;
-            // Scope so dropping `session_run` cancels any in-flight
-            // accept() — otherwise transport.shutdown() below would
-            // deadlock waiting for the listener mutex.
-            let cancelled = {
-                let session = Session::new(cfg);
-                let session_run =
-                    session.run(Arc::clone(&transport), Some(tx), Some(session_finish_rx));
-                tokio::pin!(session_run);
-                // Phase 1: either the session ends on its own (Android
-                // disconnects → read loop EOF → cleanup) or the user
-                // clicks Pause (cancel fires). Whichever happens first
-                // wins; on Pause we signal the session to wrap up and
-                // Phase 2 below awaits its goodbye + cleanup.
-                let cancelled = tokio::select! {
-                    r = &mut session_run => {
-                        match r {
-                            Ok(()) => {
-                                eprintln!("[service] session ended cleanly (Disconnected)");
-                                self.emit(ServiceState::Disconnected).await;
-                            }
-                            Err(e) => {
-                                let msg = format!("session: {e}");
-                                eprintln!("[service] {msg}");
-                                log_diagnostic(&msg);
-                                failure = Some(msg);
-                            }
+            let session = Session::new(cfg);
+            let session_run = session.run(current, Some(tx), Some(session_finish_rx));
+            tokio::pin!(session_run);
+            let cancelled = tokio::select! {
+                r = &mut session_run => {
+                    match r {
+                        Ok(()) => {
+                            eprintln!("[service] session ended cleanly (Disconnected)");
+                            self.emit(ServiceState::Disconnected).await;
                         }
-                        false
-                    }
-                    _ = &mut cancel => {
-                        eprintln!("[service] cancel requested — signaling session to finish");
-                        let _ = session_finish_tx.send(());
-                        true
-                    }
-                };
-                // Phase 2: bounded wait for the session to finish its
-                // goodbye write + cleanup. If the session was pre-handshake
-                // (stuck on accept), this just times out and the drop on
-                // scope exit handles teardown.
-                if cancelled {
-                    match tokio::time::timeout(Duration::from_secs(3), &mut session_run).await {
-                        Ok(_) => eprintln!("[service] session honored finish signal"),
-                        Err(_) => {
-                            eprintln!(
-                                "[service] session finish timed out — proceeding to teardown"
-                            );
-                            log_diagnostic("[service] session finish timed out");
+                        Err(e) => {
+                            if matches!(e, SessionError::Accept(_)) {
+                                // Open the transport again next time.
+                                shut(transport.take()).await;
+                            }
+                            let msg = format!("session: {e}");
+                            eprintln!("[service] {msg}");
+                            log_diagnostic(&msg);
+                            failure = Some(msg);
                         }
                     }
+                    false
                 }
-                cancelled
+                _ = &mut cancel => {
+                    eprintln!("[service] cancel requested — signaling session to finish");
+                    let _ = session_finish_tx.send(());
+                    true
+                }
             };
             if cancelled {
-                let _ = tokio::time::timeout(Duration::from_secs(2), transport.shutdown()).await;
+                // Bounded: the goodbye write and the engine / virtual
+                // display teardown.
+                match tokio::time::timeout(Duration::from_secs(7), &mut session_run).await {
+                    Ok(_) => eprintln!("[service] session honored finish signal"),
+                    Err(_) => {
+                        eprintln!("[service] session finish timed out — proceeding to teardown");
+                        log_diagnostic("[service] session finish timed out");
+                    }
+                }
                 event_pump.abort();
+                shut(transport).await;
                 return;
             }
-
-            // Drain the event pump and tear down the transport before
-            // the next listen iteration so adb-reverse is re-bound clean.
             event_pump.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), transport.shutdown()).await;
 
             // Pause before accepting again; repeated failures back off
             // (see retry.rs). The error stays on screen for the whole
-            // pause instead of being replaced by "Preparing".
+            // pause instead of being replaced by "Listening".
             let pause = retry.after_session(failure.is_some(), run_started.elapsed());
             if let Some(msg) = failure {
                 let n = retry.consecutive_failures();
@@ -339,7 +323,10 @@ impl Service {
             }
             tokio::select! {
                 _ = tokio::time::sleep(pause) => {},
-                _ = &mut cancel => return,
+                _ = &mut cancel => {
+                    shut(transport).await;
+                    return;
+                }
             }
         }
     }
