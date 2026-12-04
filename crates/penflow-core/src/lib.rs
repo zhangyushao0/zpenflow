@@ -31,6 +31,8 @@ pub mod sdr_white_level;
 pub mod sysinfo;
 #[cfg(windows)]
 pub mod tonemap_blit;
+#[cfg(windows)]
+pub mod worker;
 
 pub mod inject;
 pub mod packet_queue;
@@ -72,7 +74,9 @@ use crate::packet_queue::PacketQueue;
 #[cfg(windows)]
 use crate::pipeline::{Pipeline, PipelineConfig};
 #[cfg(windows)]
-use crate::route::{Candidate, Facts};
+use crate::route::{Candidate, Facts, Placement};
+#[cfg(windows)]
+use crate::worker::{StartRequest, WorkerEngine};
 
 /// Public engine handle. Owns the pipeline thread and exposes the encoded-
 /// packet queue, IDR request signal, and telemetry counters. Construct via
@@ -91,7 +95,14 @@ pub struct Engine {
     codec: Codec,
     /// The route in use, for logs and the UI.
     route: String,
-    pipeline: Option<Pipeline>,
+    backend: Option<Backend>,
+}
+
+/// Where the capture/encode pipeline runs.
+#[cfg(windows)]
+enum Backend {
+    Local(Pipeline),
+    Worker(WorkerEngine),
 }
 
 #[cfg(windows)]
@@ -136,6 +147,7 @@ impl Engine {
             acquire_timeout: Duration::from_millis(16),
             packet_queue_capacity: 8,
             pts_epoch: None,
+            with_worker: true,
         }
     }
 
@@ -143,17 +155,23 @@ impl Engine {
     /// drops oldest packets on overflow (capacity defaults to 8; freshness
     /// wins for live video).
     pub fn packet_queue(&self) -> Arc<PacketQueue<EncodedPacket>> {
-        self.pipeline
+        match self
+            .backend
             .as_ref()
-            .expect("pipeline live for engine lifetime")
-            .packet_queue()
+            .expect("backend live for engine lifetime")
+        {
+            Backend::Local(p) => p.packet_queue(),
+            Backend::Worker(w) => w.packet_queue(),
+        }
     }
 
     /// Request an IDR on the next encoded frame. Used on initial connect or
     /// when the Android client signals decoder recovery (`MSG_REQUEST_IDR`).
     pub fn request_idr(&self) {
-        if let Some(p) = self.pipeline.as_ref() {
-            p.request_idr();
+        match self.backend.as_ref() {
+            Some(Backend::Local(p)) => p.request_idr(),
+            Some(Backend::Worker(w)) => w.request_idr(),
+            None => {}
         }
     }
 
@@ -161,17 +179,21 @@ impl Engine {
     /// because DDA timed out. A handful is normal (idle desktop); spikes
     /// past ~fps×3 indicate a capture-side problem.
     pub fn keepalive_uses(&self) -> u64 {
-        self.pipeline
-            .as_ref()
-            .map(|p| p.keepalive_uses())
-            .unwrap_or(0)
+        match self.backend.as_ref() {
+            Some(Backend::Local(p)) => p.keepalive_uses(),
+            _ => 0,
+        }
     }
 
     /// Why the capture/encode thread stopped by itself (e.g. desktop
     /// duplication lost for good, encoder error). `None` while healthy.
     /// Once set, the packet queue is closed.
     pub fn failure(&self) -> Option<String> {
-        self.pipeline.as_ref().and_then(|p| p.failure())
+        match self.backend.as_ref() {
+            Some(Backend::Local(p)) => p.failure(),
+            Some(Backend::Worker(w)) => w.failure(),
+            None => None,
+        }
     }
 
     /// The monitor that was selected for capture.
@@ -211,10 +233,14 @@ impl Engine {
 
     /// Stop the pipeline and join its thread. Ignores already-stopped state.
     pub fn stop(mut self) -> EngineResult<()> {
-        if let Some(p) = self.pipeline.take() {
-            p.stop()?;
+        match self.backend.take() {
+            Some(Backend::Local(p)) => p.stop(),
+            Some(Backend::Worker(w)) => {
+                w.stop();
+                Ok(())
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -233,10 +259,18 @@ pub struct EngineBuilder {
     /// epoch and the Android HUD's translated PTS is then off by the
     /// VDD/engine-init delay; see `PipelineConfig::pts_epoch`).
     pts_epoch: Option<Instant>,
+    /// May routes run in the media worker process?
+    with_worker: bool,
 }
 
 #[cfg(windows)]
 impl EngineBuilder {
+    /// Only routes in this process (the media worker itself uses this).
+    pub fn in_process_only(mut self) -> Self {
+        self.with_worker = false;
+        self
+    }
+
     pub fn codec(mut self, c: Codec) -> Self {
         self.codecs = vec![c];
         self
@@ -323,7 +357,27 @@ impl EngineBuilder {
                 .unwrap_or(1.0);
 
         let mut tried = Vec::new();
-        for candidate in route::candidates(&facts, route::forced_method()) {
+        for candidate in route::candidates(&facts, route::forced_method(), self.with_worker) {
+            if let Placement::Worker(_) = candidate.placement {
+                // The worker tries the codecs itself.
+                let n = tried.len() + 1;
+                let started = Instant::now();
+                match self.try_worker(&monitor, &candidate) {
+                    Ok(engine) => {
+                        eprintln!(
+                            "[route] try {n}: {candidate} -> ok, {:?}, first frame in {} ms",
+                            engine.codec,
+                            started.elapsed().as_millis()
+                        );
+                        return Ok(engine);
+                    }
+                    Err(e) => {
+                        eprintln!("[route] try {n}: {candidate} -> failed: {e}");
+                        tried.push(format!("{n}) {candidate}: {e}"));
+                    }
+                }
+                continue;
+            }
             for &codec in &self.codecs {
                 let n = tried.len() + 1;
                 let started = Instant::now();
@@ -421,7 +475,37 @@ impl EngineBuilder {
             frame_rotation: frame_mode.rotation,
             codec,
             route: format!("{candidate}, {codec:?}"),
-            pipeline: Some(pipeline),
+            backend: Some(Backend::Local(pipeline)),
+        })
+    }
+
+    fn try_worker(&self, monitor: &MonitorInfo, candidate: &Candidate) -> EngineResult<Engine> {
+        let Placement::Worker(pref) = candidate.placement else {
+            unreachable!("try_worker on an in-process route");
+        };
+        let exe = worker::worker_exe()
+            .ok_or_else(|| EngineError::Worker(format!("{} not found", worker::WORKER_EXE)))?;
+        let request = StartRequest {
+            display: monitor.device_name.clone(),
+            codecs: self.codecs.clone(),
+            bitrate_bps: self.bitrate_bps,
+            fps: self.fps,
+            since_epoch: self.pts_epoch.map_or(Duration::ZERO, |e| e.elapsed()),
+        };
+        let (worker, started) =
+            WorkerEngine::spawn(&exe, pref, &request, self.packet_queue_capacity)?;
+        Ok(Engine {
+            monitor: monitor.clone(),
+            frame_size: started.frame_size,
+            frame_rotation: match started.rotation_degrees {
+                90 => 2,
+                180 => 3,
+                270 => 4,
+                _ => 1,
+            },
+            codec: started.codec,
+            route: format!("{} in the media worker ({pref})", started.route),
+            backend: Some(Backend::Worker(worker)),
         })
     }
 }

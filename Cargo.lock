@@ -2146,6 +2146,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "penflow-media"
+version = "0.2.2"
+dependencies = [
+ "penflow-core",
+]
+
+[[package]]
 name = "penflow-protocol"
 version = "0.2.2"
 dependencies = [

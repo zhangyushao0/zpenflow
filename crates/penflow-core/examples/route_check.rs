@@ -25,7 +25,15 @@ fn main() -> ExitCode {
             .or_else(|| mons.iter().find(|m| m.attached_to_desktop))
             .cloned(),
     }
-    .expect("no such display");
+    .unwrap_or_else(|| {
+        for m in &mons {
+            eprintln!(
+                "{} on {} attached={} {}x{}",
+                m.device_name, m.adapter_name, m.attached_to_desktop, m.width, m.height
+            );
+        }
+        panic!("no such display");
+    });
 
     let mut ok = true;
     for run in 1..=2 {

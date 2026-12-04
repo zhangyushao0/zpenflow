@@ -1,0 +1,7 @@
+{
+    "bundle": {
+        "resources": {
+            "../../../target/release/penflow-media.exe": "penflow-media.exe"
+        }
+    }
+}
