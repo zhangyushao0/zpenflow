@@ -253,6 +253,31 @@ async fn synthesized_leave_before_down_never_reaches_windows() {
     assert_eq!(arrivals, 1, "the pen arrives once: {frames:x?}");
 }
 
+/// A client that connects and never says HELLO is let go after the HELLO
+/// timeout, and Pause while waiting for a connection ends the session at
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_clients_and_pause_end_the_session() {
+    let (h, _rec) = start(PenBackendKind::SyntheticPointer, profile_middle(), None).await;
+    let _silent = tokio::net::TcpStream::connect(h.addr).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(8), h.task)
+        .await
+        .expect("session kept waiting for HELLO")
+        .expect("join");
+    assert!(
+        matches!(result, Err(penflow_server::SessionError::HelloTimeout(_))),
+        "{result:?}"
+    );
+
+    let (mut h, _rec) = start(PenBackendKind::SyntheticPointer, profile_middle(), None).await;
+    h.finish.take().unwrap().send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), h.task)
+        .await
+        .expect("Pause while accepting did not end the session")
+        .expect("join")
+        .expect("session result");
+}
+
 /// A full session with video: the fake tablet gets the stream config and a
 /// steady flow of video frames. Captures the first attached display (in
 /// the test VM that needs the Windows.Graphics.Capture fallback, which the

@@ -68,6 +68,10 @@ pub enum EngineError {
     #[error("media worker: {0}")]
     Worker(String),
 
+    /// The capture/encode thread panicked.
+    #[error("the capture/encode thread panicked: {0}")]
+    Panicked(String),
+
     /// The capture/encode thread delivered no packet in time.
     #[error("no encoded frame within {0:?}")]
     NoFirstPacket(Duration),

@@ -139,9 +139,9 @@ pub struct AdbLocalAbstractTransport {
     /// `adb` executable path. Lets tests / packaged installers override.
     adb_path: String,
     reverse_active: Mutex<bool>,
-    /// `adb track-devices` child that re-applies the rule after a device
-    /// reconnects. Killed on shutdown / drop.
-    watcher: std::sync::Mutex<Option<Child>>,
+    /// Re-applies the rule after a device reconnects. Stopped on
+    /// shutdown / drop.
+    watcher: DeviceWatcher,
 }
 
 impl AdbLocalAbstractTransport {
@@ -212,7 +212,7 @@ impl AdbLocalAbstractTransport {
         // 4. A replugged (or reconnected) device comes back without the
         //    rule, and the tablet could never reach us again. Watch the
         //    device list and re-apply it whenever a device becomes ready.
-        let watcher = spawn_device_watcher(&adb_path, &abstract_name, bound_port);
+        let watcher = DeviceWatcher::start(&adb_path, &abstract_name, bound_port);
 
         Ok(Self {
             abstract_name,
@@ -220,17 +220,12 @@ impl AdbLocalAbstractTransport {
             bound_port,
             adb_path,
             reverse_active: Mutex::new(true),
-            watcher: std::sync::Mutex::new(watcher),
+            watcher,
         })
     }
 
     fn stop_watcher(&self) {
-        if let Ok(mut w) = self.watcher.lock() {
-            if let Some(mut child) = w.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        self.watcher.stop();
     }
 
     /// The PC-side TCP port that ADB is forwarding to.
@@ -438,49 +433,110 @@ pub(crate) fn no_ready_device_message(devices: &[(String, String)]) -> String {
 
 /// Run `adb track-devices` and re-apply the rule on every device that
 /// becomes ready. Returns the child so the caller can stop it.
-fn spawn_device_watcher(adb_path: &str, abstract_name: &str, port: u16) -> Option<Child> {
-    let mut cmd = Command::new(adb_path);
-    cmd.arg("track-devices")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = match silent(&mut cmd).spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!(
-                "[adb] track-devices failed to start ({e}); a replugged tablet will need a restart"
-            );
-            return None;
-        }
-    };
-    let stdout = child.stdout.take()?;
-    let adb_path = adb_path.to_string();
-    let abstract_name = abstract_name.to_string();
-    std::thread::Builder::new()
-        .name("adb-track-devices".into())
-        .spawn(move || {
-            let mut ready = std::collections::HashSet::<String>::new();
-            let mut stdout = io::BufReader::new(stdout);
-            while let Ok(Some(block)) = read_track_block(&mut stdout) {
-                let now: std::collections::HashSet<String> = parse_device_list(&block)
-                    .into_iter()
-                    .filter(|(_, state)| state == "device")
-                    .map(|(serial, _)| serial)
-                    .collect();
-                // The first block lists devices bind() already set up;
-                // re-applying there is harmless, and covers a device that
-                // became ready in between.
-                for serial in now.difference(&ready) {
-                    match reverse_on(&adb_path, serial, &abstract_name, port) {
-                        Ok(()) => eprintln!("[adb] {serial} ready: reverse tunnel (re)applied"),
-                        Err(e) => eprintln!("[adb] {serial} ready but reverse failed: {e}"),
+/// Watches `adb track-devices` and re-applies the reverse rule whenever a
+/// device becomes ready. The adb daemon restarts (or `track-devices` dies)
+/// now and then; the watcher then starts it again, so a replugged tablet can
+/// always reach us for as long as the transport lives.
+struct DeviceWatcher {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child: std::sync::Arc<std::sync::Mutex<Option<Child>>>,
+}
+
+/// Pause before starting `track-devices` again after it ended.
+const WATCHER_RESTART: Duration = Duration::from_secs(2);
+
+impl DeviceWatcher {
+    fn start(adb_path: &str, abstract_name: &str, port: u16) -> Self {
+        use std::sync::atomic::Ordering;
+        let watcher = Self {
+            stop: Default::default(),
+            child: Default::default(),
+        };
+        let (stop, child) = (watcher.stop.clone(), watcher.child.clone());
+        let adb_path = adb_path.to_string();
+        let abstract_name = abstract_name.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("adb-track-devices".into())
+            .spawn(move || {
+                let mut warned = false;
+                while !stop.load(Ordering::Acquire) {
+                    let mut cmd = Command::new(&adb_path);
+                    cmd.arg("track-devices")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
+                    match silent(&mut cmd).spawn() {
+                        Ok(mut c) => {
+                            warned = false;
+                            let stdout = c.stdout.take();
+                            *child.lock().unwrap() = Some(c);
+                            // Stopped while spawning: stop() found no child
+                            // to kill, so end this one here.
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Some(stdout) = stdout {
+                                watch(&adb_path, &abstract_name, port, stdout);
+                            }
+                            if let Some(mut c) = child.lock().unwrap().take() {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                            }
+                            if !stop.load(Ordering::Acquire) {
+                                eprintln!("[adb] track-devices ended; starting it again");
+                            }
+                        }
+                        Err(e) if !warned => {
+                            eprintln!("[adb] track-devices failed to start ({e}); retrying");
+                            warned = true;
+                        }
+                        Err(_) => {}
                     }
+                    std::thread::sleep(WATCHER_RESTART);
                 }
-                ready = now;
+                if let Some(mut c) = child.lock().unwrap().take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("[adb] no device watcher ({e}); a replugged tablet will need a restart");
+        }
+        watcher
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Read device-list blocks until `track-devices` ends, re-applying the rule
+/// on every device that became ready. After a restart the rule is applied
+/// on every device again: a restarted adb daemon has dropped it.
+fn watch(adb_path: &str, abstract_name: &str, port: u16, stdout: std::process::ChildStdout) {
+    let mut ready = std::collections::HashSet::<String>::new();
+    let mut stdout = io::BufReader::new(stdout);
+    while let Ok(Some(block)) = read_track_block(&mut stdout) {
+        let now: std::collections::HashSet<String> = parse_device_list(&block)
+            .into_iter()
+            .filter(|(_, state)| state == "device")
+            .map(|(serial, _)| serial)
+            .collect();
+        // The first block lists devices bind() already set up;
+        // re-applying there is harmless, and covers a device that
+        // became ready in between.
+        for serial in now.difference(&ready) {
+            match reverse_on(adb_path, serial, abstract_name, port) {
+                Ok(()) => eprintln!("[adb] {serial} ready: reverse tunnel (re)applied"),
+                Err(e) => eprintln!("[adb] {serial} ready but reverse failed: {e}"),
             }
-        })
-        .ok()?;
-    Some(child)
+        }
+        ready = now;
+    }
 }
 
 /// Resolve a `Command::new(name)` style target through scoop's shim layer.
