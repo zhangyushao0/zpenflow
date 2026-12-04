@@ -17,6 +17,7 @@ const en = {
     stateError: "Error",
 
     heroConnected: "Connected to your tablet",
+    penVia: "pen via {pen}",
     heroWaiting: "Waiting for your tablet",
     heroPreparing: "Starting…",
     heroConnecting: "Connecting…",
@@ -128,6 +129,7 @@ const zh = {
     stateError: "出错",
 
     heroConnected: "已连接到平板",
+    penVia: "笔：{pen}",
     heroWaiting: "等待平板连接",
     heroPreparing: "正在启动…",
     heroConnecting: "正在连接…",

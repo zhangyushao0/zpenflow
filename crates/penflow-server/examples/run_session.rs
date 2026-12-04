@@ -198,8 +198,11 @@ async fn run_session_main() -> Result<(), Box<dyn std::error::Error>> {
                     peer,
                     device_width,
                     device_height,
+                    pen_backend,
                 } => {
-                    println!("[run_session] connected: {peer} → {device_width}x{device_height}");
+                    println!(
+                        "[run_session] connected: {peer} → {device_width}x{device_height}, pen via {pen_backend}"
+                    );
                 }
                 SessionEvent::Disconnected => {
                     println!("[run_session] disconnected (clean)");

@@ -40,6 +40,15 @@ pub enum PenBackendKind {
     VMulti,
 }
 
+impl std::fmt::Display for PenBackendKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SyntheticPointer => "synthetic pen",
+            Self::VMulti => "VMulti",
+        })
+    }
+}
+
 /// One synthetic-pointer pen frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyntheticPenFrame {
@@ -84,6 +93,12 @@ pub enum OsAction {
 /// Executes [`OsAction`]s.
 pub trait InputSink: Send {
     fn apply(&mut self, action: &OsAction) -> EngineResult<()>;
+
+    /// The pen device the sink can deliver to now, when it knows; asked
+    /// after a pen frame failed (VMulti may have gone away).
+    fn pen_backend(&self) -> Option<PenBackendKind> {
+        None
+    }
 }
 
 /// Sink that only records. Clone the handle before boxing the sink to read
@@ -116,6 +131,13 @@ impl InputSink for RecordingSink {
     }
 }
 
+/// Contacts injected per touch frame at most (the touch device's size).
+pub const MAX_TOUCH_CONTACTS: usize = 10;
+
+/// Touch state saved before a batch, to roll back if it is rejected:
+/// contacts down and the primary one.
+pub type SavedTouch = (BTreeMap<u32, (i32, i32)>, Option<u32>);
+
 /// The state machine.
 #[derive(Clone, Debug)]
 pub struct InputModel {
@@ -140,6 +162,9 @@ pub struct InputModel {
 
     // touch
     last_touch_pos: BTreeMap<u32, (i32, i32)>,
+    /// The gesture's first contact while it stays down; Windows treats a
+    /// primary flag that moves to another finger as a new gesture.
+    touch_primary: Option<u32>,
 }
 
 /// Pointer-lifecycle part of the pen state, restorable after a failed
@@ -165,11 +190,21 @@ impl InputModel {
             pen_eraser_sticky: false,
             release_on_leave: false,
             last_touch_pos: BTreeMap::new(),
+            touch_primary: None,
         }
     }
 
     pub fn backend(&self) -> PenBackendKind {
         self.backend
+    }
+
+    /// Carry on with another pen device. The pen re-enters on the next
+    /// sample, as after a failed injection.
+    pub fn set_backend(&mut self, backend: PenBackendKind) {
+        self.backend = backend;
+        self.last_pen_in_range = false;
+        self.last_pen_in_contact = false;
+        self.last_pen_eraser = false;
     }
 
     pub fn pen_profile(&self) -> &PenButtonProfile {
@@ -212,13 +247,13 @@ impl InputModel {
     }
 
     /// Snapshot of the touch contacts the OS has been told about.
-    pub fn touch_state(&self) -> BTreeMap<u32, (i32, i32)> {
-        self.last_touch_pos.clone()
+    pub fn touch_state(&self) -> SavedTouch {
+        (self.last_touch_pos.clone(), self.touch_primary)
     }
 
     /// Roll touch state back after a rejected touch batch.
-    pub fn restore_touch_state(&mut self, s: BTreeMap<u32, (i32, i32)>) {
-        self.last_touch_pos = s;
+    pub fn restore_touch_state(&mut self, s: SavedTouch) {
+        (self.last_touch_pos, self.touch_primary) = s;
     }
 
     pub fn pen_in_contact(&self) -> bool {
@@ -276,9 +311,14 @@ impl InputModel {
         if snapshot.is_empty() && self.last_touch_pos.is_empty() {
             return Vec::new();
         }
+        // A touch device takes at most MAX_TOUCH_CONTACTS per injection.
+        let snapshot = &snapshot[..snapshot.len().min(MAX_TOUCH_CONTACTS)];
+        if self.last_touch_pos.is_empty() {
+            self.touch_primary = snapshot.first().map(|tp| tp.id);
+        }
         let mut frames = Vec::new();
         let mut current_ids = BTreeSet::new();
-        for (i, tp) in snapshot.iter().enumerate() {
+        for tp in snapshot {
             current_ids.insert(tp.id);
             let was_down = self.last_touch_pos.contains_key(&tp.id);
             let mut flags =
@@ -288,7 +328,7 @@ impl InputModel {
             } else {
                 flags |= POINTER_FLAG_NEW | POINTER_FLAG_DOWN;
             }
-            if i == 0 {
+            if self.touch_primary == Some(tp.id) {
                 flags |= POINTER_FLAG_PRIMARY;
             }
             frames.push(TouchFrame {
@@ -300,17 +340,27 @@ impl InputModel {
         }
         for (id, (x, y)) in &self.last_touch_pos {
             if !current_ids.contains(id) {
+                let primary = if self.touch_primary == Some(*id) {
+                    POINTER_FLAG_PRIMARY
+                } else {
+                    POINTER_FLAGS(0)
+                };
                 frames.push(TouchFrame {
                     id: *id,
                     x: *x,
                     y: *y,
-                    flags: POINTER_FLAG_UP,
+                    flags: POINTER_FLAG_UP | primary,
                 });
             }
         }
         self.last_touch_pos.clear();
         for tp in snapshot {
             self.last_touch_pos.insert(tp.id, (tp.x, tp.y));
+        }
+        // Once the first finger lifts, the rest of the gesture has no
+        // primary contact.
+        if !current_ids.contains(&self.touch_primary.unwrap_or(u32::MAX)) {
+            self.touch_primary = None;
         }
         if frames.is_empty() {
             return Vec::new();
