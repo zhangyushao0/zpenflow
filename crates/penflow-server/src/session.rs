@@ -35,10 +35,11 @@ use penflow_core::Engine;
 use penflow_protocol::{
     encode_frame, extract_h264_nals, extract_hevc_nals, read_frame, ClientConfig, HelloAndroid,
     HelloPc, PenEvent, Telemetry, TimeSyncReq, TouchEvent, VideoFrame, CLIENT_CFG_FLAG_HUD,
-    CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CODEC_CAPS_H264, CODEC_CAPS_HEVC,
-    CODEC_H264, CODEC_HEVC, FRAME_FLAG_EXTENDED, FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE,
-    MSG_CLIENT_CONFIG, MSG_HELLO_ANDROID, MSG_HELLO_PC, MSG_PEN_EVENT, MSG_REQUEST_IDR,
-    MSG_TELEMETRY, MSG_TIME_SYNC_REQ, MSG_TOUCH_EVENT, MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
+    CLIENT_CFG_FLAG_SCREEN_OFF, CLIENT_PROTOCOL_REAL_LEAVE, CLIENT_PROTOCOL_STREAM_RESTART,
+    CODEC_CAPS_H264, CODEC_CAPS_HEVC, CODEC_H264, CODEC_HEVC, FRAME_FLAG_EXTENDED,
+    FRAME_FLAG_KEYFRAME, MSG_ANDROID_GOODBYE, MSG_CLIENT_CONFIG, MSG_HELLO_ANDROID, MSG_HELLO_PC,
+    MSG_PEN_EVENT, MSG_REQUEST_IDR, MSG_TELEMETRY, MSG_TIME_SYNC_REQ, MSG_TOUCH_EVENT,
+    MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME,
 };
 use penflow_transport::{Transport, TransportStream};
 
@@ -306,6 +307,34 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A session that hears nothing from the tablet this long is dead. The
 /// tablet sends a time-sync request every second.
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Engine restarts allowed within [`RESTART_WINDOW`]; one more ends the
+/// session.
+const MAX_RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+/// Recent engine restarts, to stop a restart loop.
+#[derive(Default)]
+struct Restarts(VecDeque<Instant>);
+
+impl Restarts {
+    /// Record a restart if the budget allows one.
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > RESTART_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= MAX_RESTARTS {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
 
 /// How long the end of a session waits for the goodbye to be written.
 const GOODBYE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -608,7 +637,6 @@ impl Session {
         android: HelloAndroid,
         vdd: &mut Option<VddController>,
     ) -> Result<(), SessionError> {
-        let out = &link.out;
         let capture_monitor = if vdd.is_some() {
             match finish.unless(self.bring_up_vdd(vdd)).await {
                 None => return Ok(()),
@@ -617,62 +645,91 @@ impl Session {
         } else {
             self.cfg.monitor.clone()
         };
+        let mut engine = None;
+        let result = self
+            .stream(
+                link,
+                reader,
+                finish,
+                &android,
+                &capture_monitor,
+                &mut engine,
+            )
+            .await;
+        // Tell the tablet first: stopping the engine can take a moment.
+        link.out.goodbye();
+        if let Some(engine) = engine {
+            let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
+        }
+        result
+    }
 
-        // Start the engine on a blocking thread: trying routes can take
-        // seconds. Packets are stamped against `session_start`, the same
-        // clock the time-sync replies use.
+    /// Start the engine on a blocking thread (trying routes can take
+    /// seconds). Packets are stamped against `session_start`, the clock the
+    /// time-sync replies use. `None`: the caller asked to finish; the
+    /// blocking start then completes on its own and drops the engine.
+    async fn start_engine(
+        &self,
+        link: &Link,
+        finish: &mut Finish,
+        monitor: &MonitorInfo,
+        android: &HelloAndroid,
+    ) -> Option<Result<Engine, SessionError>> {
         let codecs = codec_order(self.cfg.codec, android.codec_caps);
-        let engine_detail = format!(
+        let detail = format!(
             "{}x{}@{} {:?} {} Mbps on {} \"{}\" (adapter \"{}\", vendor 0x{:04X})",
-            capture_monitor.width,
-            capture_monitor.height,
+            monitor.width,
+            monitor.height,
             self.cfg.fps,
             codecs,
             self.cfg.bitrate_bps / 1_000_000,
-            capture_monitor.device_name,
-            if capture_monitor.looks_virtual {
+            monitor.device_name,
+            if monitor.looks_virtual {
                 "virtual"
             } else {
                 "monitor"
             },
-            capture_monitor.adapter_name,
-            capture_monitor.adapter_vendor_id,
+            monitor.adapter_name,
+            monitor.adapter_vendor_id,
         );
-        let builder = Engine::builder(capture_monitor)
+        let builder = Engine::builder(monitor.clone())
             .codecs(codecs)
             .bitrate_bps(self.cfg.bitrate_bps)
             .fps(self.cfg.fps)
             .pts_epoch(link.session_start);
-        let start = tokio::task::spawn_blocking(move || builder.start());
-        let engine = match finish.unless(start).await {
-            // Paused: the blocking start finishes on its own and drops
-            // (stops) the engine.
-            None => return Ok(()),
-            Some(joined) => joined
-                .map_err(|e| std::io::Error::other(format!("engine start: {e}")))?
-                .map_err(|source| SessionError::EngineStart {
-                    detail: engine_detail,
-                    source,
-                })?,
-        };
-        let result = self
-            .stream_with_engine(link, reader, finish, &android, &engine)
-            .await;
-        // Tell the tablet first: stopping the engine can take a moment.
-        out.goodbye();
-        let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
-        result
+        let joined = finish
+            .unless(tokio::task::spawn_blocking(move || builder.start()))
+            .await?;
+        Some(match joined {
+            Err(e) => Err(std::io::Error::other(format!("engine start: {e}")).into()),
+            Ok(started) => started.map_err(|source| SessionError::EngineStart { detail, source }),
+        })
     }
 
-    async fn stream_with_engine(
+    /// Stream until the tablet leaves, a write fails, the caller asks to
+    /// finish, or the engine fails and can't be restarted. `engine` holds
+    /// the running engine for the caller to stop.
+    ///
+    /// When the engine fails (display changed, capture lost, encoder or
+    /// worker died) and the client takes a new stream mid-session, the
+    /// engine is started again and the tablet gets a new `HELLO_PC` and
+    /// `VIDEO_CONFIG`; the connection, the input and the virtual display
+    /// carry on. Older clients ignore a second `VIDEO_CONFIG`; their session
+    /// ends and they reconnect.
+    async fn stream(
         &self,
         link: &Link,
         reader: Box<dyn AsyncRead + Send + Unpin>,
         finish: &mut Finish,
         android: &HelloAndroid,
-        engine: &Engine,
+        monitor: &MonitorInfo,
+        engine: &mut Option<Engine>,
     ) -> Result<(), SessionError> {
         let out = &link.out;
+        match self.start_engine(link, finish, monitor, android).await {
+            None => return Ok(()),
+            Some(e) => *engine = Some(e?),
+        }
         // The injector sets PER_MONITOR_AWARE_V2 process-wide, so captured
         // and injected coordinates are both physical pixels.
         let injector = Arc::new(Mutex::new(self.make_injector()?));
@@ -683,106 +740,10 @@ impl Session {
             );
             inj.set_pen_profile(self.cfg.pen_profile.clone());
         }
-        // The tablet shows the video as captured, so pen coordinates turn
-        // with the video's rotation. That is not always the output's
-        // rotation: the virtual display driver delivers a rotated desktop
-        // upright, and rotating the pen then put it 90 degrees off.
-        let rotation_deg = engine.frame_rotation_degrees();
-        let target = (
-            engine.monitor().desktop_coords.0,
-            engine.monitor().desktop_coords.1,
-            engine.monitor().width,
-            engine.monitor().height,
-            rotation_deg,
-        );
-        let coords = AffineTransform::from_normalized_to_rect(
-            target.0, target.1, target.2, target.3, target.4,
-        );
-
-        // The first packet is the keyframe that carries the parameter sets.
-        let queue = engine.packet_queue();
-        let first_pkt = match finish
-            .unless(wait_for_keyframe(&queue, Duration::from_secs(5)))
-            .await
-        {
-            None => return Ok(()),
-            Some(p) => p?,
-        };
-        // H.264 csd-0 = SPS + PPS; HEVC csd-0 = VPS + SPS + PPS.
-        let (csd0, codec_wire_id) = match engine.codec() {
-            Codec::H264 => (extract_h264_nals(&first_pkt.bytes, &[7, 8]), CODEC_H264),
-            Codec::Hevc => (
-                extract_hevc_nals(&first_pkt.bytes, &[32, 33, 34]),
-                CODEC_HEVC,
-            ),
-        };
-        if csd0.is_empty() {
-            // A keyframe without parameter sets breaks the encoder
-            // contract; fail loudly.
-            return Err(SessionError::NoKeyframe(Duration::from_secs(5)));
-        }
-
-        // HELLO_PC, CLIENT_CONFIG, VIDEO_CONFIG and the first frame. The
-        // video's size is the mode's unrotated size on a rotated display.
-        let (video_w, video_h) = engine.frame_size();
-        let hello_pc = HelloPc {
-            protocol_version: 0,
-            width: video_w.min(u16::MAX as u32) as u16,
-            height: video_h.min(u16::MAX as u32) as u16,
-            codec: codec_wire_id,
-            bitrate_bps: self.cfg.bitrate_bps,
-            fps: self.cfg.fps.min(255) as u8,
-        };
-        out.send(MSG_HELLO_PC, hello_pc.encode());
-        // Clients older than CLIENT_CONFIG skip the unknown message id.
-        let client_cfg = ClientConfig {
-            flags: if self.cfg.hud_enabled {
-                CLIENT_CFG_FLAG_HUD
-            } else {
-                0
-            },
-        };
-        out.send(MSG_CLIENT_CONFIG, client_cfg.encode());
-        out.send(MSG_VIDEO_CONFIG, csd0);
-        let first_vf = VideoFrame {
-            pts_ns: first_pkt.pts_ns,
-            flags: FRAME_FLAG_KEYFRAME,
-            capture_us: None,
-            encode_us: None,
-            coded: first_pkt.bytes,
-        };
-        out.send(MSG_VIDEO_FRAME, first_vf.encode());
-
-        notify(
-            &link.events,
-            SessionEvent::Connected {
-                peer: link.peer.clone(),
-                device_width: android.display_width,
-                device_height: android.display_height,
-            },
-        )
-        .await;
-
-        // The pumps. IDR requests from the read loop and the frame pump
-        // come back here, where the engine is.
+        let can_restart = android.protocol_version >= CLIENT_PROTOCOL_STREAM_RESTART;
+        let mut restarts = Restarts::default();
         let stats = Arc::new(Stats::default());
-        let stop = Arc::new(tokio::sync::Notify::new());
         let (idr_tx, mut idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let mut frame_pump = tokio::spawn(frame_pump(
-            queue.clone(),
-            out.clone(),
-            stats.clone(),
-            stop.clone(),
-            idr_tx.clone(),
-            self.cfg.motion_idr_threshold_bytes,
-            self.cfg.motion_idr_min_interval,
-        ));
-        let mut telemetry_pump = tokio::spawn(telemetry_pump(
-            out.clone(),
-            stats.clone(),
-            queue.clone(),
-            stop.clone(),
-        ));
         let periodic_idr = self
             .cfg
             .idr_interval
@@ -799,77 +760,214 @@ impl Session {
                     }
                 })
             });
+        // Started with the first stream; runs across restarts.
+        let mut reader = Some(reader);
+        let mut dispatch: Option<tokio::task::JoinHandle<Result<(), SessionError>>> = None;
+        let mut coords_tx: Option<tokio::sync::watch::Sender<AffineTransform>> = None;
 
-        let vscreen = virtual_screen();
-        let trace = self.open_trace(android, target, vscreen);
-        let mut dispatch = tokio::spawn(read_loop(
-            reader,
-            out.clone(),
-            injector.clone(),
-            coords,
-            vscreen,
-            trace,
-            idr_tx,
-            link.session_start,
-            self.cfg.disable_touch,
-        ));
+        let result = loop {
+            let running = engine.as_ref().expect("an engine is running");
+            let queue = running.packet_queue();
+            // The first packet is the keyframe that carries the parameter
+            // sets.
+            let first_pkt = match finish
+                .unless(wait_for_keyframe(&queue, Duration::from_secs(5)))
+                .await
+            {
+                None => break Ok(()),
+                Some(Err(e)) => break Err(e),
+                Some(Ok(p)) => p,
+            };
+            // H.264 csd-0 = SPS + PPS; HEVC csd-0 = VPS + SPS + PPS.
+            let (csd0, codec_wire_id) = match running.codec() {
+                Codec::H264 => (extract_h264_nals(&first_pkt.bytes, &[7, 8]), CODEC_H264),
+                Codec::Hevc => (
+                    extract_hevc_nals(&first_pkt.bytes, &[32, 33, 34]),
+                    CODEC_HEVC,
+                ),
+            };
+            if csd0.is_empty() {
+                // A keyframe without parameter sets breaks the encoder
+                // contract; fail loudly.
+                break Err(SessionError::NoKeyframe(Duration::from_secs(5)));
+            }
 
-        // Until the read loop ends, the writer fails, the engine dies, or
-        // the caller asks to finish.
-        let mut pump_done = false;
-        let result: Result<(), SessionError> = loop {
-            tokio::select! {
-                // The video pump only ends early if the engine died: end
-                // the session with its reason instead of a frozen stream.
-                _ = &mut frame_pump, if !pump_done => {
-                    pump_done = true;
-                    if let Some(why) = engine.failure() {
-                        eprintln!("[session] engine stopped: {why}");
-                        break Err(SessionError::EngineStopped(why));
+            // HELLO_PC (CLIENT_CONFIG on the first stream only),
+            // VIDEO_CONFIG and the first frame. The video's size is the
+            // mode's unrotated size on a rotated display.
+            let (video_w, video_h) = running.frame_size();
+            let hello_pc = HelloPc {
+                protocol_version: 0,
+                width: video_w.min(u16::MAX as u32) as u16,
+                height: video_h.min(u16::MAX as u32) as u16,
+                codec: codec_wire_id,
+                bitrate_bps: self.cfg.bitrate_bps,
+                fps: self.cfg.fps.min(255) as u8,
+            };
+            out.send(MSG_HELLO_PC, hello_pc.encode());
+            if dispatch.is_none() {
+                // Clients older than CLIENT_CONFIG skip the unknown id.
+                let flags = if self.cfg.hud_enabled {
+                    CLIENT_CFG_FLAG_HUD
+                } else {
+                    0
+                };
+                out.send(MSG_CLIENT_CONFIG, ClientConfig { flags }.encode());
+            }
+            out.send(MSG_VIDEO_CONFIG, csd0);
+            let first_vf = VideoFrame {
+                pts_ns: first_pkt.pts_ns,
+                flags: FRAME_FLAG_KEYFRAME,
+                capture_us: None,
+                encode_us: None,
+                coded: first_pkt.bytes,
+            };
+            out.send(MSG_VIDEO_FRAME, first_vf.encode());
+
+            // The tablet shows the video as captured, so pen coordinates
+            // turn with the video's rotation. That is not always the
+            // output's rotation: the virtual display driver delivers a
+            // rotated desktop upright.
+            let m = running.monitor();
+            let target = (
+                m.desktop_coords.0,
+                m.desktop_coords.1,
+                m.width,
+                m.height,
+                running.frame_rotation_degrees(),
+            );
+            let coords = AffineTransform::from_normalized_to_rect(
+                target.0, target.1, target.2, target.3, target.4,
+            );
+            match (&coords_tx, reader.take()) {
+                (Some(tx), _) => {
+                    let _ = tx.send(coords);
+                }
+                (None, Some(reader)) => {
+                    notify(
+                        &link.events,
+                        SessionEvent::Connected {
+                            peer: link.peer.clone(),
+                            device_width: android.display_width,
+                            device_height: android.display_height,
+                        },
+                    )
+                    .await;
+                    let (tx, rx) = tokio::sync::watch::channel(coords);
+                    coords_tx = Some(tx);
+                    let vscreen = virtual_screen();
+                    dispatch = Some(tokio::spawn(read_loop(
+                        reader,
+                        out.clone(),
+                        injector.clone(),
+                        rx,
+                        vscreen,
+                        self.open_trace(android, target, vscreen),
+                        idr_tx.clone(),
+                        link.session_start,
+                        self.cfg.disable_touch,
+                    )));
+                }
+                (None, None) => unreachable!("the reader is taken with the first stream"),
+            }
+
+            // This stream's pumps.
+            let stop = Arc::new(tokio::sync::Notify::new());
+            let mut frame_pump = tokio::spawn(frame_pump(
+                queue.clone(),
+                out.clone(),
+                stats.clone(),
+                stop.clone(),
+                idr_tx.clone(),
+                self.cfg.motion_idr_threshold_bytes,
+                self.cfg.motion_idr_min_interval,
+            ));
+            let mut telemetry_pump = tokio::spawn(telemetry_pump(
+                out.clone(),
+                stats.clone(),
+                queue.clone(),
+                stop.clone(),
+            ));
+            let read = dispatch.as_mut().expect("the read loop runs");
+            let mut pump_done = false;
+            // `Err(why)`: the engine failed.
+            let end: Result<Result<(), SessionError>, String> = loop {
+                tokio::select! {
+                    // The video pump only ends early when the engine died.
+                    _ = &mut frame_pump, if !pump_done => {
+                        pump_done = true;
+                        if let Some(why) = running.failure() {
+                            break Err(why);
+                        }
+                    }
+                    r = &mut *read => break Ok(r.unwrap_or_else(|join_err| {
+                        Err(SessionError::Io(std::io::Error::other(format!(
+                            "read_loop join: {join_err}"
+                        ))))
+                    })),
+                    _ = out.closed() => {
+                        break Ok(Err(out.take_error().unwrap_or_else(|| {
+                            SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
+                        })));
+                    }
+                    Some(()) = idr_rx.recv() => running.request_idr(),
+                    _ = finish.wait() => {
+                        eprintln!("[session] finish signal — ending the session");
+                        break Ok(Ok(()));
                     }
                 }
-                r = &mut dispatch => break r.unwrap_or_else(|join_err| {
-                    Err(SessionError::Io(std::io::Error::other(format!(
-                        "read_loop join: {join_err}"
-                    ))))
-                }),
-                _ = out.closed() => {
-                    break Err(out.take_error().unwrap_or_else(|| {
-                        SessionError::Io(std::io::ErrorKind::BrokenPipe.into())
-                    }));
+            };
+            stop.notify_waiters();
+            for pump in [&mut frame_pump, &mut telemetry_pump] {
+                if pump.is_finished() {
+                    continue;
                 }
-                Some(()) = idr_rx.recv() => engine.request_idr(),
-                _ = finish.wait() => {
-                    eprintln!("[session] finish signal — ending the session");
-                    break Ok(());
+                if tokio::time::timeout(Duration::from_millis(500), &mut *pump)
+                    .await
+                    .is_err()
+                {
+                    pump.abort();
+                }
+            }
+            match end {
+                Ok(r) => break r,
+                Err(why) if !can_restart => {
+                    eprintln!("[session] engine stopped: {why}");
+                    break Err(SessionError::EngineStopped(why));
+                }
+                Err(why) if !restarts.allow() => {
+                    eprintln!(
+                        "[session] engine stopped: {why}; {MAX_RESTARTS} restarts in {RESTART_WINDOW:?} already, giving up"
+                    );
+                    break Err(SessionError::EngineStopped(why));
+                }
+                Err(why) => {
+                    eprintln!("[session] engine stopped: {why}; starting a new stream");
+                    if let Some(old) = engine.take() {
+                        let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+                    }
+                    match self.start_engine(link, finish, monitor, android).await {
+                        None => break Ok(()),
+                        Some(Err(e)) => break Err(e),
+                        Some(Ok(e)) => *engine = Some(e),
+                    }
                 }
             }
         };
 
         // Stop the read loop before the injector goes: its Drop releases
         // held keys and buttons and lifts the pen while the target monitor
-        // still exists.
-        // (A finished task must not be awaited again.)
-        if !dispatch.is_finished() {
-            dispatch.abort();
-            let _ = (&mut dispatch).await;
+        // still exists. (A finished task must not be awaited again.)
+        if let Some(mut read) = dispatch {
+            if !read.is_finished() {
+                read.abort();
+                let _ = (&mut read).await;
+            }
         }
         if let Some(task) = periodic_idr {
             task.abort();
         }
         drop(injector);
-        stop.notify_waiters();
-        for pump in [&mut frame_pump, &mut telemetry_pump] {
-            if pump.is_finished() {
-                continue;
-            }
-            if tokio::time::timeout(Duration::from_millis(500), &mut *pump)
-                .await
-                .is_err()
-            {
-                pump.abort();
-            }
-        }
         result
     }
 
@@ -973,7 +1071,7 @@ impl Session {
             reader,
             out.clone(),
             injector,
-            coords,
+            tokio::sync::watch::channel(coords).1,
             vscreen,
             trace,
             idr_tx,
@@ -1324,7 +1422,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     out: Outbound,
     injector: Arc<Mutex<InputInjector>>,
-    coords: AffineTransform,
+    coords: tokio::sync::watch::Receiver<AffineTransform>,
     vscreen: (i32, i32, u32, u32),
     mut trace: Option<TraceWriter>,
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
@@ -1360,6 +1458,8 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     // Test-only switch: reproduce the pre-filter behaviour (A/B runs).
     let filter_leaves = std::env::var("PENFLOW_DISABLE_LEAVE_FILTER").as_deref() != Ok("1");
     loop {
+        // A new stream after an engine restart can move or turn the target.
+        let coords = *coords.borrow();
         let deadline = leave_filter.deadline();
         let next = tokio::select! {
             r = frame_rx.recv() => r,
@@ -1466,6 +1566,19 @@ mod tests {
     }
 
     use super::*;
+
+    /// A restart loop ends: the fourth failure within a minute is final.
+    #[test]
+    fn restarts_are_limited_per_minute() {
+        let mut r = Restarts::default();
+        assert!((0..MAX_RESTARTS).all(|_| r.allow()));
+        assert!(!r.allow());
+        // Restarts older than the window no longer count.
+        for t in r.0.iter_mut() {
+            *t -= RESTART_WINDOW + Duration::from_secs(1);
+        }
+        assert!(r.allow());
+    }
 
     /// A closed packet queue (engine stopped or died) must end the video
     /// pump promptly; it used to spin on empty pops forever, so a dead

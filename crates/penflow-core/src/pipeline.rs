@@ -270,7 +270,7 @@ impl Pipeline {
                     drop(state);
                     r
                 }))
-                .unwrap_or_else(|panic| Err(EngineError::Panicked(panic_message(&panic))));
+                .unwrap_or_else(|panic| Err(EngineError::Panicked(panic_message(&*panic))));
                 // Whatever the reason, nothing will be pushed any more:
                 // record why (if it failed) and close the queue so the
                 // consumer wakes up instead of waiting on a dead producer.
@@ -615,7 +615,8 @@ impl LoopState {
                         );
                     }
                     self.queue.push(pkt);
-                    self.packets.fetch_add(1, Ordering::Release);
+                    let n = self.packets.fetch_add(1, Ordering::Release) + 1;
+                    fault_panic_after(n);
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -625,6 +626,21 @@ impl LoopState {
             }
         }
         Ok(())
+    }
+}
+
+/// Test switch: `PENFLOW_FAULT_PANIC_AFTER=N` panics the encode thread
+/// after its Nth packet, once per process, to exercise recovery.
+fn fault_panic_after(packets: u64) {
+    static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let after = *AFTER.get_or_init(|| {
+        std::env::var("PENFLOW_FAULT_PANIC_AFTER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    });
+    if after.is_some_and(|n| packets >= n) && !FIRED.swap(true, Ordering::AcqRel) {
+        panic!("PENFLOW_FAULT_PANIC_AFTER={packets}");
     }
 }
 
