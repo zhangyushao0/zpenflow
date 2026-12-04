@@ -377,7 +377,7 @@ pub struct Session {
 
 impl Session {
     /// Create the session orchestrator. Doesn't open the transport yet —
-    /// that happens in [`run`].
+    /// that happens in [`Self::run`].
     pub fn new(cfg: SessionConfig) -> Self {
         Self { cfg }
     }
@@ -1504,9 +1504,9 @@ pub fn pen_sample_from_event(
         pressure: pe.pressure,
         tilt_x_deg: pe.tilt_x as i32,
         tilt_y_deg: pe.tilt_y as i32,
-        in_range: pe.phase != 4,               // 4 = leave
-        in_contact: matches!(pe.phase, 1 | 2), // down or move
-        eraser: pe.tool == 1,
+        in_range: pe.in_range(),
+        in_contact: pe.in_contact(),
+        eraser: pe.is_eraser(),
         buttons: pe.buttons,
         captured_at: None,
     }

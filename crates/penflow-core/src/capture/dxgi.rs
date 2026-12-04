@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{
-    DXGI_STATUS_OCCLUDED, E_ACCESSDENIED, E_INVALIDARG, S_OK, WAIT_TIMEOUT,
+    DXGI_STATUS_OCCLUDED, E_ACCESSDENIED, E_INVALIDARG, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::{
@@ -614,12 +614,6 @@ fn clamp_timeout_ms(d: Duration) -> u32 {
     } else {
         ms as u32
     }
-}
-
-// Suppress "unused" for symbols only consumed via `match arms`.
-#[allow(dead_code)]
-fn _ok_alias() -> windows::core::HRESULT {
-    S_OK
 }
 
 #[cfg(test)]

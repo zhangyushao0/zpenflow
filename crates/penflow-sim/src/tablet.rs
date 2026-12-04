@@ -16,11 +16,12 @@ use tokio::task::JoinHandle;
 
 /// Wire pen phases (Android `PenInputCapture.kt`).
 pub mod phase {
-    pub const HOVER: u8 = 0;
-    pub const DOWN: u8 = 1;
-    pub const MOVE: u8 = 2;
-    pub const UP: u8 = 3;
-    pub const LEAVE: u8 = 4;
+    use penflow_protocol::PenEvent;
+    pub const HOVER: u8 = PenEvent::HOVER;
+    pub const DOWN: u8 = PenEvent::DOWN;
+    pub const MOVE: u8 = PenEvent::MOVE;
+    pub const UP: u8 = PenEvent::UP;
+    pub const LEAVE: u8 = PenEvent::LEAVE;
 }
 
 /// A MovinkPad Pro 14 handshake (landscape 2880x1800, 3 barrel buttons)

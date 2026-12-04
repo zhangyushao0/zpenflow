@@ -322,11 +322,7 @@ impl WorkerEngine {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        crate::win::hidden(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| EngineError::Worker(format!("starting {}: {e}", exe.display())))?;

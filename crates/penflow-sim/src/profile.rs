@@ -9,31 +9,19 @@
 //! - `mouse:left|right|middle`
 //! - `eraser`
 //!
-//! KEY: `ctrl`, `shift`, `alt`, `space`, `tab`, `esc`, `enter`, a letter or
-//! a digit. Unspecified slots keep the engine default (hold Ctrl, hold
-//! Shift, tap E).
+//! KEY: any name the GUI accepts (`ctrl`, `shift`, `alt`, `win`, `space`,
+//! `tab`, `esc`, `enter`, arrows, `f1`..`f24`, a letter or a digit; see
+//! `penflow_core::inject::binding::key_from_name`). Unspecified slots keep
+//! the engine default (hold Ctrl, hold Shift, tap E).
 
-use penflow_core::inject::binding::{Binding, MouseButtonKind, PenButtonProfile};
+use penflow_core::inject::binding::{key_from_name, Binding, MouseButtonKind, PenButtonProfile};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 
-/// Parse one key name.
+/// Parse one key name (the same names the GUI's bindings use).
 pub fn parse_key(name: &str) -> Result<VIRTUAL_KEY, String> {
-    let n = name.trim().to_ascii_lowercase();
-    Ok(match n.as_str() {
-        "ctrl" | "control" => VK_CONTROL,
-        "shift" => VK_SHIFT,
-        "alt" => VK_MENU,
-        "space" => VK_SPACE,
-        "tab" => VK_TAB,
-        "esc" | "escape" => VK_ESCAPE,
-        "enter" | "return" => VK_RETURN,
-        s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
-            VIRTUAL_KEY(s.as_bytes()[0].to_ascii_uppercase() as u16)
-        }
-        _ => return Err(format!("unknown key '{name}'")),
-    })
+    key_from_name(name.trim()).ok_or_else(|| format!("unknown key '{name}'"))
 }
 
 /// Inverse of [`parse_key`] for display.

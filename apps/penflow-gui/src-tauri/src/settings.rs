@@ -243,7 +243,7 @@ impl Default for PenBindings {
 }
 
 /// One pen-button → input-action mapping. Mirrors the OTD-inspired
-/// `Binding` enum in `docs/design.md` §6.6. Concrete VK lookup happens
+/// `Binding` enum in `docs/history/design.md` §6.6. Concrete VK lookup happens
 /// at injection time (see `penflow-core::inject::binding`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

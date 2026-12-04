@@ -65,7 +65,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
 
-use crate::cursor_blit::compile_hlsl;
+use crate::d3d11::compile_hlsl;
 use crate::d3d11::D3d11Context;
 use crate::error::{EngineError, EngineResult};
 

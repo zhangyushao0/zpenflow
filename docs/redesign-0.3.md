@@ -340,6 +340,18 @@ Not changed, with the reason:
   `HANDOFF.md` move to `docs/history/` with a note; comments that narrate
   fixed issues are rewritten as statements of current behaviour.
 
+Done in phase 7, with these changes of plan:
+
+- `debug.log` is gone; everything goes to `penflow.log`. Levels were not
+  added: each line names its component (`[session]`, `[route]`, …), and
+  that has been enough to read a user's log.
+- The shared Win32 module (`penflow_core::win`) has `hidden` and `wide_z`.
+  The two elevation paths (the GUI's `run_elevated_wait`, the VDD helper)
+  stay apart: they report different errors and wait differently, and
+  neither can be tested without a UAC prompt.
+- The GUI's "reinstall pen driver" runs `devcon update` when a VMulti
+  device node already exists, so it no longer adds a second virtual pen.
+
 ## 9. Phases
 
 Each phase is one PR, merged on green CI, verified as noted.

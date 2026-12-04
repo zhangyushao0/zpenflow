@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use std::ptr;
 
 use windows::core::{Interface, Result, GUID, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, HMODULE, VARIANT_TRUE};
+use windows::Win32::Foundation::{E_FAIL, HMODULE, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -558,9 +558,4 @@ fn describe_nal_types(nals: &[u8]) -> String {
         })
         .collect();
     format!("({})", parts.join(", "))
-}
-
-#[allow(dead_code)]
-fn unused_close(h: windows::Win32::Foundation::HANDLE) {
-    let _ = unsafe { CloseHandle(h) };
 }

@@ -50,9 +50,7 @@ mod imp {
         }
     }
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    use penflow_core::win::wide_z as wide;
 
     /// Security attributes built from [`SDDL`]; frees the descriptor on drop.
     struct Sa {

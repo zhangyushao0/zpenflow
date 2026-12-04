@@ -30,19 +30,7 @@ mod imp {
     /// charged once at task-creation time and never again.
     const ADMIN_TASK_NAME: &str = "Penflow";
 
-    /// `CREATE_NO_WINDOW` — same trick the adb transport uses. Without
-    /// this every `schtasks` invocation pops a console flicker for a
-    /// fraction of a second since the GUI exe has no parent console.
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    fn silent(cmd: &mut Command) -> &mut Command {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW)
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    use penflow_core::win::{hidden, wide_z};
 
     pub fn current_exe() -> std::io::Result<PathBuf> {
         std::env::current_exe()
@@ -81,7 +69,7 @@ mod imp {
 
     pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
         unsafe {
-            let subkey = to_wide(RUN_KEY);
+            let subkey = wide_z(RUN_KEY);
             let mut hkey: HKEY = HKEY::default();
             let create = RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -101,12 +89,12 @@ mod imp {
                 )));
             }
 
-            let value = to_wide(VALUE_NAME);
+            let value = wide_z(VALUE_NAME);
             let result: std::io::Result<()> = if enabled {
                 let exe = current_exe()?;
                 // Quote the path so spaces don't split it on logon.
                 let cmd = format!("\"{}\"", exe.display());
-                let cmd_w = to_wide(&cmd);
+                let cmd_w = wide_z(&cmd);
                 let r = RegSetValueExW(
                     hkey,
                     PCWSTR(value.as_ptr()),
@@ -177,8 +165,8 @@ mod imp {
     /// Triggers a UAC prompt; if the user declines, returns `Err`.
     pub fn relaunch_elevated() -> std::io::Result<()> {
         let exe = current_exe()?;
-        let exe_w = to_wide(&exe.to_string_lossy());
-        let verb_w = to_wide("runas");
+        let exe_w = wide_z(exe.as_os_str());
+        let verb_w = wide_z("runas");
         unsafe {
             let h = ShellExecuteW(
                 None,
@@ -209,7 +197,7 @@ mod imp {
         cmd.args(["/Query", "/TN", ADMIN_TASK_NAME])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        silent(&mut cmd)
+        hidden(&mut cmd)
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -270,7 +258,7 @@ mod imp {
         cmd.args(["/Run", "/TN", ADMIN_TASK_NAME])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let status = silent(&mut cmd).status()?;
+        let status = hidden(&mut cmd).status()?;
         if status.success() {
             Ok(())
         } else {
@@ -289,7 +277,7 @@ mod imp {
         if is_elevated() {
             let mut cmd = Command::new("schtasks.exe");
             cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let out = silent(&mut cmd).output()?;
+            let out = hidden(&mut cmd).output()?;
             return if out.status.success() {
                 Ok(())
             } else {
@@ -303,9 +291,9 @@ mod imp {
 
         // Unelevated path: runas via ShellExecuteEx, wait for exit code.
         let params = serialize_args(args);
-        let exe_w = to_wide("schtasks.exe");
-        let params_w = to_wide(&params);
-        let verb_w = to_wide("runas");
+        let exe_w = wide_z("schtasks.exe");
+        let params_w = wide_z(&params);
+        let verb_w = wide_z("runas");
 
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -340,10 +328,17 @@ mod imp {
     /// Run an arbitrary executable elevated, wait for completion,
     /// return its exit code. UAC prompt unless we're already elevated.
     /// Used by the VMulti fallback-install command (issue #23 follow-up).
+    /// Whether a VMulti device node (`pentablet\hid`) exists, working or
+    /// not. Same check as the MSI: `devcon find` needs no elevation.
+    pub fn vmulti_node_exists(devcon: &std::path::Path) -> std::io::Result<bool> {
+        let out = hidden(Command::new(devcon).args(["find", r"pentablet\hid"])).output()?;
+        Ok(!String::from_utf8_lossy(&out.stdout).contains("No matching"))
+    }
+
     pub fn run_elevated_wait(exe: &std::path::Path, params: &str) -> std::io::Result<i32> {
-        let exe_w = to_wide(&exe.to_string_lossy());
-        let params_w = to_wide(params);
-        let verb_w = to_wide("runas");
+        let exe_w = wide_z(exe.as_os_str());
+        let params_w = wide_z(params);
+        let verb_w = wide_z("runas");
 
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -428,6 +423,9 @@ mod imp {
         Err(std::io::Error::other(
             "admin task only implemented on Windows",
         ))
+    }
+    pub fn vmulti_node_exists(_devcon: &std::path::Path) -> std::io::Result<bool> {
+        Ok(false)
     }
     pub fn run_elevated_wait(_exe: &std::path::Path, _params: &str) -> std::io::Result<i32> {
         Err(std::io::Error::other(
