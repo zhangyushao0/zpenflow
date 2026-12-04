@@ -307,11 +307,16 @@ Not changed, with the reason:
 
 ## 7. Input
 
-- **`DesktopMapping`**: one object holds the captured monitor's desktop
-  rect and the virtual-screen origin, used by both injectors, refreshed on
-  `WM_DISPLAYCHANGE`. Today an arrangement change that keeps the resolution
-  (moving a monitor, changing the primary) leaves the pen on the wrong spot
-  until reconnect.
+- **Mapping follows the arrangement**: one value holds the captured
+  display's desktop rect and the virtual screen, sent to the read loop
+  through a watch channel. A task checks the display's desktop corner and
+  the virtual screen every 500 ms and updates the mapping when either
+  moved. Before, an arrangement change that kept the resolution (moving a
+  display, changing the primary) left the pen on the wrong spot until
+  reconnect. Polling, not `WM_DISPLAYCHANGE`: the session has no window,
+  and two cheap calls twice a second cost less than a hidden window and
+  its message thread. A mode or rotation change already restarts the
+  stream, which sends a new mapping.
 - **Injector backend is visible and recoverable.** `Connected` reports
   VMulti or synthetic pen; injection errors are counted and rate-limited in
   the log; a VMulti write failure reopens the device or falls back to the
@@ -346,5 +351,5 @@ Each phase is one PR, merged on green CI, verified as noted.
 | 3 | **Media worker** (`penflow-media.exe`, `VideoSource`, placement, MSI) | host and VM with the worker forced; the #47 reporter's log |
 | 4 | **Session reliability**: outbound task, timeouts, panic guard, in-session engine restart, persistent transport | headless simulator scenarios (stalled writer, dead peer, engine panic); VM |
 | 5 | **Latency**: queue depths, copies, keyframe request coalescing, Android input dispatch and batching, leave-filter gating, VDD start waits | `capture_latency` example, HUD numbers before/after on the MovinkPad |
-| 6 | **Input mapping and injector visibility** | sim scenario: monitor moved mid-session; VM |
+| 6 | **Input mapping and injector visibility** | unit tests (mapping update, touch primary and cap, VMulti fallback); MovinkPad. Moving a display mid-session is not yet checked end to end |
 | 7 | **Cleanup and docs** | CI; read-through |

@@ -62,10 +62,9 @@ use super::model::{
 use super::vmulti::VMultiPen;
 use super::{PenSample, TouchPoint};
 
-/// Multi-touch device capacity. Win32 docs allow up to 256, but the kernel
-/// caps practical injection at MAX_TOUCH_COUNT=10. Matches the predecessor
-/// (HANDOFF §1.5) and is plenty for the MovinkPad's 10-finger panel.
-const MAX_TOUCH_CONTACTS: u32 = 10;
+/// Multi-touch device capacity: the kernel caps practical injection at
+/// MAX_TOUCH_COUNT=10, plenty for the MovinkPad's 10-finger panel.
+const MAX_TOUCH_CONTACTS: u32 = super::model::MAX_TOUCH_CONTACTS as u32;
 
 /// Pen + touch injector: the pure [`InputModel`] decides what the OS should
 /// see, an [`InputSink`] delivers it. Production uses [`Win32Sink`]; tests
@@ -99,9 +98,9 @@ impl InputInjector {
         }
     }
 
-    /// Whether VMulti is the active pen backend.
-    pub fn using_vmulti(&self) -> bool {
-        self.model.backend() == PenBackendKind::VMulti
+    /// The device pen samples go to.
+    pub fn pen_backend(&self) -> PenBackendKind {
+        self.model.backend()
     }
 
     /// Read-only view of the state machine (tests / diagnostics).
@@ -128,10 +127,24 @@ impl InputInjector {
         let before = self.model.pen_lifecycle();
         let actions = self.model.pen(sample);
         let (res, pointer_failed) = self.apply_tracked(&actions);
-        if pointer_failed {
-            self.model.restore_pen_lifecycle(before);
+        if !pointer_failed {
+            return res;
         }
-        res
+        self.model.restore_pen_lifecycle(before);
+        // The pen device went away for good (VMulti uninstalled or
+        // disabled): carry on with the one that is left.
+        match self.sink.pen_backend() {
+            Some(now) if now != self.model.backend() => {
+                eprintln!(
+                    "[inject] {} is gone; pen input continues on the {now}",
+                    self.model.backend()
+                );
+                self.model.set_backend(now);
+                let actions = self.model.pen(sample);
+                self.apply(&actions)
+            }
+            _ => res,
+        }
     }
 
     /// Inject a multi-touch snapshot (contacts currently down).
@@ -193,8 +206,9 @@ impl Drop for InputInjector {
 
 /// Executes [`OsAction`]s against the live Windows input stack.
 pub struct Win32Sink {
-    /// `CreateSyntheticPointerDevice(PT_PEN, 1, …)`.
-    pen_device: HSYNTHETICPOINTERDEVICE,
+    /// `CreateSyntheticPointerDevice(PT_PEN, 1, …)`, created on first use:
+    /// with VMulti it is never needed.
+    pen_device: Option<HSYNTHETICPOINTERDEVICE>,
     /// `CreateSyntheticPointerDevice(PT_TOUCH, MAX_TOUCH_CONTACTS, …)`.
     touch_device: HSYNTHETICPOINTERDEVICE,
     /// VMulti virtual digitizer (issue #23). `None` when the driver is not
@@ -214,18 +228,9 @@ impl Win32Sink {
         let _ =
             unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
-        let pen_device = unsafe {
-            CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
-                .map_err(EngineError::from)?
-        };
-        let touch_device = match unsafe {
+        let touch_device = unsafe {
             CreateSyntheticPointerDevice(PT_TOUCH, MAX_TOUCH_CONTACTS, POINTER_FEEDBACK_DEFAULT)
-        } {
-            Ok(h) => h,
-            Err(e) => {
-                unsafe { DestroySyntheticPointerDevice(pen_device) };
-                return Err(EngineError::from(e));
-            }
+                .map_err(EngineError::from)?
         };
 
         // PENFLOW_DISABLE_VMULTI=1 forces the synthetic-pointer path even
@@ -249,10 +254,56 @@ impl Win32Sink {
         };
 
         Ok(Self {
-            pen_device,
+            pen_device: None,
             touch_device,
             vmulti,
         })
+    }
+
+    fn pen_device(&mut self) -> EngineResult<HSYNTHETICPOINTERDEVICE> {
+        if let Some(d) = self.pen_device {
+            return Ok(d);
+        }
+        let d = unsafe {
+            CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
+                .map_err(EngineError::from)?
+        };
+        self.pen_device = Some(d);
+        Ok(d)
+    }
+
+    /// Write a VMulti report; on failure open the device again once (it
+    /// comes back after a driver restart), else give it up.
+    fn write_vmulti(&mut self, report: &super::vmulti::VMultiPenSample) -> EngineResult<()> {
+        let Some(v) = self.vmulti.as_mut() else {
+            // Gone: the injector moves to the synthetic pen.
+            return Err(EngineError::Win32(windows::core::Error::from_thread()));
+        };
+        let Err(first) = v.write_pen(report) else {
+            return Ok(());
+        };
+        let reopened = VMultiPen::open()
+            .ok()
+            .and_then(|mut v| v.write_pen(report).is_ok().then_some(v));
+        match reopened {
+            Some(v) => {
+                eprintln!("[inject] VMulti write failed ({first}); reopened the device");
+                self.vmulti = Some(v);
+                Ok(())
+            }
+            None => {
+                eprintln!(
+                    "[inject] VMulti write failed ({first}) and the device can't be reopened"
+                );
+                self.vmulti = None;
+                Err(match first {
+                    crate::inject::vmulti::VMultiError::Win32(w) => EngineError::Win32(w),
+                    crate::inject::vmulti::VMultiError::NotFound => {
+                        EngineError::Win32(windows::core::Error::from_thread())
+                    }
+                })
+            }
+        }
     }
 }
 
@@ -262,20 +313,18 @@ impl InputSink for Win32Sink {
             OsAction::Key { vk, down } => send_key(*vk, *down),
             OsAction::MouseMove { x, y } => send_mouse_move_to(*x, *y),
             OsAction::MouseButton { kind, down } => send_mouse_button(*kind, *down),
-            OsAction::SyntheticPen(frame) => inject_pen_frame(self.pen_device, frame),
+            OsAction::SyntheticPen(frame) => inject_pen_frame(self.pen_device()?, frame),
             OsAction::SyntheticTouch(frames) => inject_touch_frames(self.touch_device, frames),
-            OsAction::VMultiPen(report) => match self.vmulti.as_mut() {
-                Some(v) => v.write_pen(report).map_err(|e| match e {
-                    crate::inject::vmulti::VMultiError::Win32(w) => EngineError::Win32(w),
-                    crate::inject::vmulti::VMultiError::NotFound => {
-                        EngineError::Win32(windows::core::Error::from_thread())
-                    }
-                }),
-                // Model was built for VMulti but the sink has none — only
-                // reachable through a test wiring mistake.
-                None => Ok(()),
-            },
+            OsAction::VMultiPen(report) => self.write_vmulti(report),
         }
+    }
+
+    fn pen_backend(&self) -> Option<PenBackendKind> {
+        Some(if self.vmulti.is_some() {
+            PenBackendKind::VMulti
+        } else {
+            PenBackendKind::SyntheticPointer
+        })
     }
 }
 
@@ -283,7 +332,9 @@ impl Drop for Win32Sink {
     fn drop(&mut self) {
         unsafe {
             DestroySyntheticPointerDevice(self.touch_device);
-            DestroySyntheticPointerDevice(self.pen_device);
+            if let Some(pen) = self.pen_device {
+                DestroySyntheticPointerDevice(pen);
+            }
         }
     }
 }

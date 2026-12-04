@@ -3,7 +3,7 @@
 
 const q = new URLSearchParams(location.search);
 const STATES = {
-    connected: { state: "connected", device_width: 2880, device_height: 1800, peer: "adb:5LL21V5000084" },
+    connected: { state: "connected", device_width: 2880, device_height: 1800, peer: "adb:5LL21V5000084", pen: "VMulti" },
     listening: { state: "listening" },
     connecting: { state: "connecting", peer: "adb:5LL21V5000084" },
     preparing: { state: "preparing" },

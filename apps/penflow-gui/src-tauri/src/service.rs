@@ -58,6 +58,8 @@ pub enum ServiceState {
         peer: String,
         device_width: u16,
         device_height: u16,
+        /// Where pen input goes: "VMulti" or "synthetic pen".
+        pen: String,
     },
     /// Session ended cleanly; the loop is about to go back to listening.
     Disconnected,
@@ -339,10 +341,12 @@ fn translate_event(ev: SessionEvent) -> ServiceState {
             peer,
             device_width,
             device_height,
+            pen_backend,
         } => ServiceState::Connected {
             peer,
             device_width,
             device_height,
+            pen: pen_backend.to_string(),
         },
         SessionEvent::Disconnected => ServiceState::Disconnected,
         SessionEvent::Errored(e) => ServiceState::Error { message: e },

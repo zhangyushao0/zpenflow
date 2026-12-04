@@ -231,3 +231,76 @@ mod tests {
         }
     }
 }
+
+/// The current top-left corner of display `device_name` (`\.\DISPLAYn`) on
+/// the desktop, in the process's DPI awareness, or `None` if it isn't on
+/// the desktop. Cheap (no DXGI): meant for polling the arrangement.
+pub fn desktop_origin(device_name: &str) -> Option<(i32, i32)> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    };
+
+    struct Search<'a> {
+        name: &'a str,
+        found: Option<(i32, i32)>,
+    }
+    unsafe extern "system" fn visit(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(m, &mut info.monitorInfo) }.as_bool() {
+            let len = info.szDevice.iter().position(|c| *c == 0).unwrap_or(32);
+            if String::from_utf16_lossy(&info.szDevice[..len]).eq_ignore_ascii_case(search.name) {
+                let r = info.monitorInfo.rcMonitor;
+                search.found = Some((r.left, r.top));
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut search = Search {
+        name: device_name,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(visit),
+            LPARAM(&mut search as *mut Search as isize),
+        );
+    }
+    search.found
+}
+
+#[cfg(test)]
+mod origin_tests {
+    /// Every attached display's DXGI desktop corner is what GDI reports.
+    #[test]
+    fn desktop_origin_matches_dxgi() {
+        let _ = unsafe {
+            windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            )
+        };
+        let factory = crate::d3d11::create_dxgi_factory().unwrap();
+        for m in super::enumerate(&factory).unwrap() {
+            if m.attached_to_desktop {
+                assert_eq!(
+                    super::desktop_origin(&m.device_name),
+                    Some((m.desktop_coords.0, m.desktop_coords.1)),
+                    "{}",
+                    m.device_name
+                );
+            }
+        }
+        assert_eq!(super::desktop_origin(r"\.\DISPLAY999"), None);
+    }
+}

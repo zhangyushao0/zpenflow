@@ -270,6 +270,57 @@ fn touch_snapshots_diff_into_down_update_up() {
     assert!(m.touch(&[]).is_empty());
 }
 
+/// The gesture's first finger stays primary while it is down; when it
+/// lifts, no other finger takes over (Windows would see a new gesture), and
+/// the next gesture's first finger is primary again.
+#[test]
+fn the_first_finger_stays_primary_for_the_gesture() {
+    use windows::Win32::UI::Input::Pointer::POINTER_FLAG_PRIMARY;
+    let mut m = InputModel::new(PenBackendKind::VMulti);
+    let tp = |id| TouchPoint {
+        id,
+        x: 0,
+        y: 0,
+        state: TouchState::Update,
+    };
+    let primary = |v: Vec<OsAction>| -> Vec<u32> {
+        match v.as_slice() {
+            [OsAction::SyntheticTouch(f)] => f
+                .iter()
+                .filter(|f| has(f.flags, POINTER_FLAG_PRIMARY))
+                .map(|f| f.id)
+                .collect(),
+            other => panic!("expected one touch batch, got {other:?}"),
+        }
+    };
+    assert_eq!(primary(m.touch(&[tp(7)])), [7]);
+    // A second finger listed first doesn't take the primary flag.
+    assert_eq!(primary(m.touch(&[tp(3), tp(7)])), [7]);
+    // The first finger lifts (its up keeps the flag); nobody takes over.
+    assert_eq!(primary(m.touch(&[tp(3)])), [7]);
+    assert_eq!(primary(m.touch(&[tp(3), tp(4)])), Vec::<u32>::new());
+    m.touch(&[]);
+    assert_eq!(primary(m.touch(&[tp(4)])), [4]);
+}
+
+/// More contacts than the touch device takes are not injected.
+#[test]
+fn touch_batches_are_capped_at_the_device_size() {
+    let mut m = InputModel::new(PenBackendKind::VMulti);
+    let many: Vec<TouchPoint> = (0..12)
+        .map(|id| TouchPoint {
+            id,
+            x: 0,
+            y: 0,
+            state: TouchState::Update,
+        })
+        .collect();
+    match m.touch(&many).as_slice() {
+        [OsAction::SyntheticTouch(f)] => assert_eq!(f.len(), MAX_TOUCH_CONTACTS),
+        other => panic!("expected one touch batch, got {other:?}"),
+    }
+}
+
 // ------------------------------------------------- bug reproductions
 
 /// Issue #49 ("held indefinitely"): the session ends — USB unplugged, app
@@ -486,6 +537,32 @@ fn rejected_pen_frame_is_retried_as_new_pointer() {
         "flags {:#x}",
         f[0].flags.0
     );
+}
+
+/// VMulti going away mid-session (driver disabled) moves the pen to the
+/// synthetic pointer; the sample that failed is delivered there, as a new
+/// pointer.
+#[test]
+fn a_lost_vmulti_falls_back_to_the_synthetic_pen() {
+    struct NoVMulti(RecordingSink);
+    impl InputSink for NoVMulti {
+        fn apply(&mut self, a: &OsAction) -> crate::error::EngineResult<()> {
+            if matches!(a, OsAction::VMultiPen(_)) {
+                return Err(EngineError::Win32(windows::core::Error::empty()));
+            }
+            self.0.apply(a)
+        }
+        fn pen_backend(&self) -> Option<PenBackendKind> {
+            Some(PenBackendKind::SyntheticPointer)
+        }
+    }
+    let log = RecordingSink::new();
+    let mut inj = InputInjector::with_sink(PenBackendKind::VMulti, Box::new(NoVMulti(log.clone())));
+    inj.inject_pen(&down(5, 5, 0)).unwrap();
+    assert_eq!(inj.pen_backend(), PenBackendKind::SyntheticPointer);
+    let f = pen_frames(&log.actions());
+    assert_eq!(f.len(), 1);
+    assert!(has(f[0].flags, POINTER_FLAG_NEW) && has(f[0].flags, POINTER_FLAG_DOWN));
 }
 
 #[test]

@@ -485,7 +485,8 @@ function HomePage({ ctx }) {
         error: t("heroError"),
     }[ph];
     const heroSub = {
-        connected: `${status.device_width}×${status.device_height} · ${status.peer ?? ""}`,
+        connected: [`${status.device_width}×${status.device_height}`, status.peer, status.pen && t("penVia", { pen: status.pen })]
+            .filter(Boolean).join(" · "),
         waiting: t("subWaiting"),
         preparing: t("subPreparing"),
         connecting: status.peer ?? "",

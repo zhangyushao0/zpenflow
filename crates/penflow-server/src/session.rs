@@ -28,6 +28,7 @@ use tokio::sync::Mutex;
 
 use penflow_core::encoder::{Codec, EncodedPacket};
 use penflow_core::inject::coords::AffineTransform;
+use penflow_core::inject::model::PenBackendKind;
 use penflow_core::inject::win_ink::InputInjector;
 use penflow_core::inject::{PenSample, TouchPoint, TouchState};
 use penflow_core::monitors::MonitorInfo;
@@ -136,6 +137,8 @@ pub enum SessionEvent {
         device_width: u16,
         /// Android-side display height reported in `HELLO_ANDROID`.
         device_height: u16,
+        /// Where pen input goes: VMulti, or the synthetic pen without it.
+        pen_backend: PenBackendKind,
     },
     /// Clean disconnect from the client (`MSG_ANDROID_GOODBYE` or EOF).
     Disconnected,
@@ -764,7 +767,8 @@ impl Session {
         // Started with the first stream; runs across restarts.
         let mut reader = Some(reader);
         let mut dispatch: Option<tokio::task::JoinHandle<Result<(), SessionError>>> = None;
-        let mut coords_tx: Option<tokio::sync::watch::Sender<AffineTransform>> = None;
+        let mut mapping_tx: Option<Arc<tokio::sync::watch::Sender<Mapping>>> = None;
+        let mut arrangement: Option<tokio::task::JoinHandle<()>> = None;
 
         let result = loop {
             let running = engine.as_ref().expect("an engine is running");
@@ -830,40 +834,45 @@ impl Session {
             // output's rotation: the virtual display driver delivers a
             // rotated desktop upright.
             let m = running.monitor();
-            let target = (
-                m.desktop_coords.0,
-                m.desktop_coords.1,
-                m.width,
-                m.height,
-                running.frame_rotation_degrees(),
-            );
-            let coords = AffineTransform::from_normalized_to_rect(
-                target.0, target.1, target.2, target.3, target.4,
-            );
-            match (&coords_tx, reader.take()) {
+            let mapping = Mapping {
+                target: (
+                    m.desktop_coords.0,
+                    m.desktop_coords.1,
+                    m.width,
+                    m.height,
+                    running.frame_rotation_degrees(),
+                ),
+                vscreen: virtual_screen(),
+            };
+            match (&mapping_tx, reader.take()) {
                 (Some(tx), _) => {
-                    let _ = tx.send(coords);
+                    let _ = tx.send(mapping);
                 }
                 (None, Some(reader)) => {
+                    let pen_backend = injector.lock().await.pen_backend();
                     notify(
                         &link.events,
                         SessionEvent::Connected {
                             peer: link.peer.clone(),
                             device_width: android.display_width,
                             device_height: android.display_height,
+                            pen_backend,
                         },
                     )
                     .await;
-                    let (tx, rx) = tokio::sync::watch::channel(coords);
-                    coords_tx = Some(tx);
-                    let vscreen = virtual_screen();
+                    let (tx, rx) = tokio::sync::watch::channel(mapping);
+                    let tx = Arc::new(tx);
+                    arrangement = Some(tokio::spawn(follow_arrangement(
+                        m.device_name.clone(),
+                        tx.clone(),
+                    )));
+                    mapping_tx = Some(tx);
                     dispatch = Some(tokio::spawn(read_loop(
                         reader,
                         out.clone(),
                         injector.clone(),
                         rx,
-                        vscreen,
-                        self.open_trace(android, target, vscreen),
+                        self.open_trace(android, mapping.target, mapping.vscreen),
                         idr_tx.clone(),
                         link.session_start,
                         self.cfg.disable_touch,
@@ -975,7 +984,7 @@ impl Session {
                 let _ = (&mut read).await;
             }
         }
-        if let Some(task) = periodic_idr {
+        for task in [periodic_idr, arrangement].into_iter().flatten() {
             task.abort();
         }
         drop(injector);
@@ -1032,17 +1041,16 @@ impl Session {
             4 => 270,
             _ => 0,
         };
-        let target = (
-            monitor.desktop_coords.0,
-            monitor.desktop_coords.1,
-            monitor.width,
-            monitor.height,
-            rotation_deg,
-        );
-        let coords = AffineTransform::from_normalized_to_rect(
-            target.0, target.1, target.2, target.3, target.4,
-        );
-
+        let mapping = Mapping {
+            target: (
+                monitor.desktop_coords.0,
+                monitor.desktop_coords.1,
+                monitor.width,
+                monitor.height,
+                rotation_deg,
+            ),
+            vscreen: virtual_screen(),
+        };
         let hello_pc = HelloPc {
             protocol_version: 0,
             width: monitor.width.min(u16::MAX as u32) as u16,
@@ -1064,32 +1072,38 @@ impl Session {
             ClientConfig { flags: cfg_flags }.encode(),
         );
 
+        let pen_backend = injector.lock().await.pen_backend();
         notify(
             &link.events,
             SessionEvent::Connected {
                 peer: link.peer.clone(),
                 device_width: android.display_width,
                 device_height: android.display_height,
+                pen_backend,
             },
         )
         .await;
 
         // No engine: IDR requests go nowhere.
         let (idr_tx, _idr_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let vscreen = virtual_screen();
-        let trace = self.open_trace(&android, target, vscreen);
+        let trace = self.open_trace(&android, mapping.target, mapping.vscreen);
+        let (tx, rx) = tokio::sync::watch::channel(mapping);
+        let arrangement = AbortOnDrop(tokio::spawn(follow_arrangement(
+            monitor.device_name.clone(),
+            Arc::new(tx),
+        )));
         let read = read_loop(
             reader,
             out.clone(),
             injector,
-            tokio::sync::watch::channel(coords).1,
-            vscreen,
+            rx,
             trace,
             idr_tx,
             link.session_start,
             self.cfg.disable_touch,
             android.protocol_version,
         );
+        let _arrangement = arrangement;
         tokio::select! {
             r = read => r,
             _ = out.closed() => Err(out.take_error().unwrap_or_else(|| {
@@ -1109,6 +1123,96 @@ struct Link {
     peer: String,
     events: Option<tokio::sync::mpsc::Sender<SessionEvent>>,
     session_start: Instant,
+}
+
+/// Where pen input lands: the target display (`x, y, w, h,
+/// rotation_deg` in desktop pixels) and the virtual screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mapping {
+    target: (i32, i32, u32, u32, u32),
+    vscreen: (i32, i32, u32, u32),
+}
+
+/// How often the display arrangement is checked.
+const ARRANGEMENT_POLL: Duration = Duration::from_millis(500);
+
+/// Follow the display arrangement. Moving a display or changing the
+/// primary moves the target's desktop corner and the virtual screen
+/// without a mode change, so the capture carries on and only the pen
+/// mapping has to follow. (A mode or rotation change restarts the stream,
+/// which sends a new mapping.)
+async fn follow_arrangement(device: String, mapping: Arc<tokio::sync::watch::Sender<Mapping>>) {
+    let mut tick = tokio::time::interval(ARRANGEMENT_POLL);
+    loop {
+        tick.tick().await;
+        if mapping.is_closed() {
+            return;
+        }
+        let Some((x, y)) = penflow_core::monitors::desktop_origin(&device) else {
+            continue;
+        };
+        let vscreen = virtual_screen();
+        mapping.send_if_modified(|m| {
+            let moved = m.rearrange((x, y), vscreen);
+            if moved {
+                eprintln!(
+                    "[session] display arrangement changed: {device} now at ({x}, {y}), virtual screen {vscreen:?}"
+                );
+            }
+            moved
+        });
+    }
+}
+
+impl Mapping {
+    /// Move the target to `origin` inside `vscreen`, keeping its size and
+    /// rotation. `false` if nothing changed.
+    fn rearrange(&mut self, origin: (i32, i32), vscreen: (i32, i32, u32, u32)) -> bool {
+        if (self.target.0, self.target.1) == origin && self.vscreen == vscreen {
+            return false;
+        }
+        (self.target.0, self.target.1) = origin;
+        self.vscreen = vscreen;
+        true
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Logs a repeating failure at most every few seconds, with a count of
+/// the ones in between: a pen sample fails 120 times a second while, say,
+/// the secure desktop is up.
+#[derive(Default)]
+struct ErrorLog {
+    last: Option<Instant>,
+    suppressed: u32,
+}
+
+impl ErrorLog {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn report(&mut self, what: &str, e: &dyn std::fmt::Debug) {
+        if self.last.is_some_and(|t| t.elapsed() < Self::EVERY) {
+            self.suppressed += 1;
+            return;
+        }
+        if self.suppressed > 0 {
+            eprintln!(
+                "[read_loop] {what} failed: {e:?} ({} more since the last report)",
+                self.suppressed
+            );
+        } else {
+            eprintln!("[read_loop] {what} failed: {e:?}");
+        }
+        self.last = Some(Instant::now());
+        self.suppressed = 0;
+    }
 }
 
 async fn notify(events: &Option<tokio::sync::mpsc::Sender<SessionEvent>>, ev: SessionEvent) {
@@ -1360,9 +1464,10 @@ async fn flush_leave(
     injector: &Mutex<InputInjector>,
     coords: &AffineTransform,
     vscreen: (i32, i32, u32, u32),
+    errors: &mut ErrorLog,
 ) {
     if let Some(leave) = filter.flush() {
-        inject_pen_event(injector, &leave, coords, vscreen).await;
+        inject_pen_event(injector, &leave, coords, vscreen, errors).await;
     }
 }
 
@@ -1371,10 +1476,11 @@ async fn inject_pen_event(
     ev: &PenEvent,
     coords: &AffineTransform,
     vscreen: (i32, i32, u32, u32),
+    errors: &mut ErrorLog,
 ) {
     let sample = pen_sample_from_event(ev, coords, vscreen);
     if let Err(e) = injector.lock().await.inject_pen(&sample) {
-        eprintln!("[read_loop] pen inject failed: {e:?}");
+        errors.report("pen inject", &e);
     }
 }
 
@@ -1428,8 +1534,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     out: Outbound,
     injector: Arc<Mutex<InputInjector>>,
-    coords: tokio::sync::watch::Receiver<AffineTransform>,
-    vscreen: (i32, i32, u32, u32),
+    mapping: tokio::sync::watch::Receiver<Mapping>,
     mut trace: Option<TraceWriter>,
     idr_tx: tokio::sync::mpsc::UnboundedSender<()>,
     session_start: Instant,
@@ -1453,14 +1558,9 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             }
         }
     });
-    struct AbortOnDrop(tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
     let _reader_guard = AbortOnDrop(reader_task);
 
+    let (mut pen_errors, mut touch_errors) = (ErrorLog::default(), ErrorLog::default());
     let mut leave_filter = LeaveFilter::new();
     // Clients from protocol 1 on send only real proximity exits; older
     // ones also send the HOVER_EXIT before every touch-down, which the
@@ -1469,8 +1569,11 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     let filter_leaves = client_protocol < CLIENT_PROTOCOL_REAL_LEAVE
         && std::env::var("PENFLOW_DISABLE_LEAVE_FILTER").as_deref() != Ok("1");
     loop {
-        // A new stream after an engine restart can move or turn the target.
-        let coords = *coords.borrow();
+        // A new stream, or a rearranged desktop, can move or turn the target.
+        let Mapping { target, vscreen } = *mapping.borrow();
+        let coords = AffineTransform::from_normalized_to_rect(
+            target.0, target.1, target.2, target.3, target.4,
+        );
         let deadline = leave_filter.deadline();
         let next = tokio::select! {
             r = frame_rx.recv() => r,
@@ -1478,7 +1581,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 if deadline.is_some() =>
             {
                 if let Some(leave) = leave_filter.flush() {
-                    inject_pen_event(&injector, &leave, &coords, vscreen).await;
+                    inject_pen_event(&injector, &leave, &coords, vscreen, &mut pen_errors).await;
                 }
                 continue;
             }
@@ -1491,15 +1594,36 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
                 ) =>
             {
-                flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
+                flush_leave(
+                    &mut leave_filter,
+                    &injector,
+                    &coords,
+                    vscreen,
+                    &mut pen_errors,
+                )
+                .await;
                 return Ok(());
             }
             Some(Err(e)) => {
-                flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
+                flush_leave(
+                    &mut leave_filter,
+                    &injector,
+                    &coords,
+                    vscreen,
+                    &mut pen_errors,
+                )
+                .await;
                 return Err(e);
             }
             None => {
-                flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
+                flush_leave(
+                    &mut leave_filter,
+                    &injector,
+                    &coords,
+                    vscreen,
+                    &mut pen_errors,
+                )
+                .await;
                 return Ok(());
             }
         };
@@ -1516,10 +1640,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 let pe = PenEvent::decode(&payload)?;
                 if filter_leaves {
                     for ev in leave_filter.push(pe, Instant::now()) {
-                        inject_pen_event(&injector, &ev, &coords, vscreen).await;
+                        inject_pen_event(&injector, &ev, &coords, vscreen, &mut pen_errors).await;
                     }
                 } else {
-                    inject_pen_event(&injector, &pe, &coords, vscreen).await;
+                    inject_pen_event(&injector, &pe, &coords, vscreen, &mut pen_errors).await;
                 }
             }
             MSG_TOUCH_EVENT => {
@@ -1530,14 +1654,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // see them as stuck-pressed until the next session.
                     let mut inj = injector.lock().await;
                     if let Err(e) = inj.inject_touch(&[]) {
-                        eprintln!("[read_loop] touch lift (disable_touch) failed: {e:?}");
+                        touch_errors.report("touch lift (disable_touch)", &e);
                     }
                     continue;
                 }
                 let snapshot = touch_points_from_event(&te, &coords);
                 let mut inj = injector.lock().await;
                 if let Err(e) = inj.inject_touch(&snapshot) {
-                    eprintln!("[read_loop] touch inject failed: {e:?}");
+                    touch_errors.report("touch inject", &e);
                 }
             }
             MSG_TIME_SYNC_REQ => {
@@ -1550,7 +1674,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             }
             MSG_ANDROID_GOODBYE => {
                 eprintln!("[read_loop] android sent goodbye");
-                flush_leave(&mut leave_filter, &injector, &coords, vscreen).await;
+                flush_leave(
+                    &mut leave_filter,
+                    &injector,
+                    &coords,
+                    vscreen,
+                    &mut pen_errors,
+                )
+                .await;
                 return Ok(());
             }
             other => {
@@ -1577,6 +1708,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// Moving the display (or the primary) moves only the target's corner
+    /// and the virtual screen; size and rotation stay with the stream.
+    #[test]
+    fn a_moved_display_moves_only_the_corner() {
+        let mut m = Mapping {
+            target: (0, 0, 2880, 1800, 90),
+            vscreen: (0, 0, 4800, 1800),
+        };
+        assert!(!m.rearrange((0, 0), (0, 0, 4800, 1800)));
+        assert!(m.rearrange((-2880, 0), (-2880, 0, 4800, 1800)));
+        assert_eq!(m.target, (-2880, 0, 2880, 1800, 90));
+        assert_eq!(m.vscreen, (-2880, 0, 4800, 1800));
+        // The primary moved, not this display: only the virtual screen changes.
+        assert!(m.rearrange((-2880, 0), (-2880, -200, 4800, 2000)));
+        assert_eq!(m.target, (-2880, 0, 2880, 1800, 90));
+    }
 
     /// A restart loop ends: the fourth failure within a minute is final.
     #[test]
