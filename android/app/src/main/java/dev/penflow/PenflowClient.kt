@@ -508,14 +508,21 @@ class PenflowClient(
 
     @Volatile
     private var lastKeyframeRequestNs = 0L
+    @Volatile
+    private var keyframeRequestPending = false
 
-    /** Ask the PC for a keyframe, at most every 500 ms (the decoder asks
-     *  once per loss, but a burst of losses must not flood the link). */
+    /** Ask the PC for a keyframe, at most every 500 ms. A request inside
+     *  that window is sent when it ends instead of being dropped: the
+     *  earlier one may have been answered by a keyframe the decoder lost
+     *  too, and waiting for the next natural one can take a whole GOP. */
     private fun requestKeyframe(out: DataOutputStream) {
-        val now = System.nanoTime()
-        if (now - lastKeyframeRequestNs < 500_000_000L) return
-        lastKeyframeRequestNs = now
+        if (keyframeRequestPending) return
+        keyframeRequestPending = true
+        val waitNs = 500_000_000L - (System.nanoTime() - lastKeyframeRequestNs)
         scope.launch {
+            if (waitNs > 0) kotlinx.coroutines.delay(waitNs / 1_000_000)
+            keyframeRequestPending = false
+            lastKeyframeRequestNs = System.nanoTime()
             try {
                 sendMutex.withLock {
                     Protocol.sendMsg(out, Protocol.MSG_REQUEST_IDR, ByteArray(0))
@@ -572,27 +579,40 @@ class PenflowClient(
     }
 
     private suspend fun penSendLoop(out: DataOutputStream) {
-        for (s in penChannel) {
-            val payload = Protocol.encodePenEvent(
-                tsNs = s.tsNs,
-                phase = s.phase,
-                x = s.xNorm,
-                y = s.yNorm,
-                pressure = s.pressure,
-                tiltX = s.tiltX,
-                tiltY = s.tiltY,
-                buttonsBitmask = s.buttons,
-                tool = s.tool
-            )
+        val batch = java.io.ByteArrayOutputStream()
+        for (first in penChannel) {
+            // Everything already waiting goes out in the same write.
+            batch.reset()
+            var s: PenInputCapture.PenSample? = first
+            var n = 0
+            while (s != null && n < MAX_PEN_BATCH) {
+                batch.write(Protocol.frame(Protocol.MSG_PEN_EVENT, encodePen(s)))
+                n++
+                s = if (n < MAX_PEN_BATCH) penChannel.tryReceive().getOrNull() else null
+            }
             try {
                 sendMutex.withLock {
-                    Protocol.sendMsg(out, Protocol.MSG_PEN_EVENT, payload)
+                    out.write(batch.toByteArray())
+                    out.flush()
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "pen send failed", t)
             }
         }
     }
+
+    private fun encodePen(s: PenInputCapture.PenSample): ByteArray =
+        Protocol.encodePenEvent(
+            tsNs = s.tsNs,
+            phase = s.phase,
+            x = s.xNorm,
+            y = s.yNorm,
+            pressure = s.pressure,
+            tiltX = s.tiltX,
+            tiltY = s.tiltY,
+            buttonsBitmask = s.buttons,
+            tool = s.tool
+        )
 
     fun disconnect() {
         cancelPendingDisconnect()
@@ -627,5 +647,7 @@ class PenflowClient(
 
     companion object {
         private const val TAG = "PenflowClient"
+        /** Pen samples sent in one write at most. */
+        private const val MAX_PEN_BATCH = 32
     }
 }

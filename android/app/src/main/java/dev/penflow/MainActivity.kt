@@ -2,9 +2,11 @@ package dev.penflow
 
 import android.app.Activity
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -77,6 +79,11 @@ class MainActivity : Activity() {
         val root = findViewById<View>(android.R.id.content)
         root.isFocusable = true
         root.isFocusableInTouchMode = true
+        // Deliver pen (and touch) events as they arrive instead of batched to the
+        // next vsync: up to a frame less pen latency (Android 11+).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
+        }
 
         penCapture = PenInputCapture(
             activeRect = { activeRect },

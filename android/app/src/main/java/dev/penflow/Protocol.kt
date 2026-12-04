@@ -51,10 +51,19 @@ object Protocol {
     const val CODEC_CAPS_HEVC = 1 shl 1
     const val CODEC_CAPS_AV1 = 1 shl 2
 
+    /** One message, header included, ready to write. */
+    fun frame(type: Byte, payload: ByteArray): ByteArray {
+        val buf = ByteBuffer.allocate(5 + payload.size).order(ByteOrder.BIG_ENDIAN)
+        buf.put(type)
+        buf.putInt(payload.size)
+        buf.put(payload)
+        return buf.array()
+    }
+
+    /** Send one message in a single write (the socket is unbuffered, so
+     *  header and payload written apart were separate packets). */
     fun sendMsg(out: DataOutputStream, type: Byte, payload: ByteArray) {
-        out.writeByte(type.toInt())
-        out.writeInt(payload.size)
-        out.write(payload)
+        out.write(frame(type, payload))
         out.flush()
     }
 
