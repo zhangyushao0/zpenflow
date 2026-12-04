@@ -57,6 +57,9 @@ pub struct Gpu {
     pub name: String,
     pub vendor_id: u32,
     pub device_id: u32,
+    /// Video memory of its own: a few hundred MB at most for an
+    /// integrated GPU, gigabytes for a dedicated one.
+    pub dedicated_memory: u64,
 }
 
 impl Gpu {
@@ -85,6 +88,7 @@ pub fn hardware_gpus(factory: &IDXGIFactory6) -> EngineResult<Vec<Gpu>> {
             name: String::from_utf16_lossy(&desc.Description[..n]),
             vendor_id: desc.VendorId,
             device_id: desc.DeviceId,
+            dedicated_memory: desc.DedicatedVideoMemory as u64,
         });
     }
     Ok(gpus)
@@ -133,9 +137,6 @@ pub struct Facts {
     pub driving: Option<Gpu>,
     /// The GPU this process renders on.
     pub process: Option<Gpu>,
-    /// The GPU Windows gives a process that asks for power saving: the
-    /// integrated GPU of a two-GPU laptop.
-    pub power_saving: Option<i64>,
 }
 
 impl Facts {
@@ -150,24 +151,15 @@ impl Facts {
                 name: monitor.adapter_name.clone(),
                 vendor_id: monitor.adapter_vendor_id,
                 device_id: monitor.adapter_device_id,
+                dedicated_memory: 0,
             });
         let driving = crate::display_config::driving_adapter_luid(&monitor.device_name)
             .and_then(|luid| gpus.iter().find(|g| g.luid == luid).cloned());
-        let power_saving = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                0,
-                windows::Win32::Graphics::Dxgi::DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-            )
-        }
-        .and_then(|a| unsafe { a.GetDesc1() })
-        .ok()
-        .map(|d| crate::display_config::luid_to_i64(d.AdapterLuid));
         Self {
             display: monitor.device_name.clone(),
             listed,
             driving,
             process: gpus.first().cloned(),
-            power_saving,
         }
     }
 
@@ -270,10 +262,14 @@ pub fn candidates(
     let worker_only = with_worker && worker_forced();
     if with_worker && (other_driving.is_some() || worker_only) {
         let target = other_driving.unwrap_or(&facts.listed);
-        let first = if facts.power_saving == Some(target.luid) {
-            GpuPreference::PowerSaving
-        } else {
+        // Asking Windows which GPU "power saving" means doesn't work from
+        // a process that was itself placed on the dedicated GPU: it
+        // answers with that GPU. Dedicated video memory tells them apart.
+        let process_memory = facts.process.as_ref().map_or(0, |p| p.dedicated_memory);
+        let first = if target.dedicated_memory > process_memory {
             GpuPreference::HighPerformance
+        } else {
+            GpuPreference::PowerSaving
         };
         for pref in [first, first.other()] {
             list.push(Candidate {
@@ -345,12 +341,14 @@ pub fn forced_method() -> Option<CaptureMethod> {
 mod tests {
     use super::*;
 
+    /// "dGPU" has 4 GB of its own memory, anything else 128 MB.
     fn gpu(luid: i64, name: &str) -> Gpu {
         Gpu {
             luid,
             name: name.into(),
             vendor_id: luid as u32,
             device_id: 1,
+            dedicated_memory: if name == "dGPU" { 4 << 30 } else { 128 << 20 },
         }
     }
 
@@ -358,7 +356,6 @@ mod tests {
         Facts {
             display: display.into(),
             process: Some(listed.clone()),
-            power_saving: driving.as_ref().map(|d| d.luid),
             listed,
             driving,
         }
@@ -425,6 +422,13 @@ mod tests {
             ]
         );
         assert!(list[2..4].iter().all(|c| c.gpu.luid == 2));
+        // The other way round (a process on the iGPU, a display driven by
+        // the dGPU), the worker asks for high performance first.
+        let g = facts("DISPLAY_H", gpu(2, "iGPU"), Some(gpu(1, "dGPU")));
+        assert_eq!(
+            workers(&candidates(&g, None, true)),
+            [GpuPreference::HighPerformance, GpuPreference::PowerSaving]
+        );
         // Not in the worker itself, nor where one GPU does everything.
         assert!(workers(&candidates(&f, None, false)).is_empty());
         let single = facts("\\\\.\\DISPLAY_G", gpu(1, "GPU"), Some(gpu(1, "GPU")));
