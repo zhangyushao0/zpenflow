@@ -55,16 +55,18 @@ pub enum EngineError {
     #[error("DXGI Output Duplication access lost; reinit failed too")]
     AccessLostUnrecoverable,
 
-    /// Desktop duplication was refused for this process and the
-    /// Windows.Graphics.Capture fallback failed as well.
-    #[error(
-        "screen capture could not start: desktop duplication: {duplication}; \
-         Windows.Graphics.Capture: {wgc}"
-    )]
-    CaptureUnavailable {
-        duplication: Box<EngineError>,
-        wgc: Box<EngineError>,
-    },
+    /// No route (capture method, GPU, codec) delivered an encoded frame.
+    /// `tried` lists each route with why it failed.
+    #[error("no way to capture and encode {display} worked: {tried}")]
+    NoRoute { display: String, tried: String },
+
+    /// The capture/encode thread stopped before its first packet.
+    #[error("the capture/encode thread stopped: {0}")]
+    PipelineStopped(String),
+
+    /// The capture/encode thread delivered no packet in time.
+    #[error("no encoded frame within {0:?}")]
+    NoFirstPacket(Duration),
 
     /// The captured display changed under a running capture: resolution,
     /// rotation, or it was unplugged. The encoder is sized for the old

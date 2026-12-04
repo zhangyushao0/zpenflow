@@ -18,9 +18,13 @@ pub mod cursor_blit;
 #[cfg(windows)]
 pub mod d3d11;
 #[cfg(windows)]
+pub mod display_config;
+#[cfg(windows)]
 pub mod encoder;
 #[cfg(windows)]
 pub mod monitors;
+#[cfg(windows)]
+pub mod route;
 #[cfg(windows)]
 pub mod sdr_white_level;
 #[cfg(windows)]
@@ -67,6 +71,8 @@ use crate::monitors::MonitorInfo;
 use crate::packet_queue::PacketQueue;
 #[cfg(windows)]
 use crate::pipeline::{Pipeline, PipelineConfig};
+#[cfg(windows)]
+use crate::route::{Candidate, Facts};
 
 /// Public engine handle. Owns the pipeline thread and exposes the encoded-
 /// packet queue, IDR request signal, and telemetry counters. Construct via
@@ -82,6 +88,9 @@ pub struct Engine {
     /// upright). Not always the output's rotation: some drivers (e.g.
     /// the IddCx virtual display) deliver rotated desktops upright.
     frame_rotation: u32,
+    codec: Codec,
+    /// The route in use, for logs and the UI.
+    route: String,
     pipeline: Option<Pipeline>,
 }
 
@@ -101,7 +110,7 @@ impl Engine {
     pub fn builder(monitor: MonitorInfo) -> EngineBuilder {
         EngineBuilder {
             monitor,
-            codec: Codec::Hevc,
+            codecs: vec![Codec::Hevc],
             bitrate_bps: 50_000_000,
             fps: 60,
             // One-frame budget at 60 fps. The acquire_timeout doubles as
@@ -170,6 +179,18 @@ impl Engine {
         &self.monitor
     }
 
+    /// The codec of the encoded video: the first of the builder's codecs
+    /// that worked.
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    /// The capture method, GPU and codec in use, e.g.
+    /// `desktop duplication on NVIDIA GeForce RTX 5070, Hevc`.
+    pub fn route(&self) -> &str {
+        &self.route
+    }
+
     /// Width and height of the encoded video.
     pub fn frame_size(&self) -> (u32, u32) {
         self.frame_size
@@ -200,7 +221,8 @@ impl Engine {
 #[cfg(windows)]
 pub struct EngineBuilder {
     monitor: MonitorInfo,
-    codec: Codec,
+    /// In order of preference.
+    codecs: Vec<Codec>,
     bitrate_bps: u32,
     fps: u32,
     acquire_timeout: Duration,
@@ -216,7 +238,14 @@ pub struct EngineBuilder {
 #[cfg(windows)]
 impl EngineBuilder {
     pub fn codec(mut self, c: Codec) -> Self {
-        self.codec = c;
+        self.codecs = vec![c];
+        self
+    }
+
+    /// Codecs to try, best first (e.g. HEVC, then H.264 if the tablet
+    /// decodes both). Empty means HEVC.
+    pub fn codecs(mut self, c: Vec<Codec>) -> Self {
+        self.codecs = if c.is_empty() { vec![Codec::Hevc] } else { c };
         self
     }
 
@@ -250,15 +279,17 @@ impl EngineBuilder {
         self
     }
 
-    /// Build and start the engine. Constructs the D3D11 context on the
-    /// monitor's owning adapter, the DDA capturer, the BGRA→NV12 converter,
-    /// the MF HEVC session, and finally the pipeline thread.
+    /// Build and start the engine on the first route that works.
+    ///
+    /// The routes come from [`route::candidates`]; each is tried with each
+    /// codec in turn, and counts as working once its pipeline has encoded
+    /// a frame. One log line per try, so a bug report shows every route
+    /// and why it failed.
     pub fn start(self) -> EngineResult<Engine> {
         // Process-wide DPI awareness so DXGI output dimensions are physical
-        // pixels, not DIPs (gate-2 finding §4.4b — without this, capture on
-        // a 4K monitor at 150% scaling reports 2560×1440 instead of
-        // 3840×2160 and the encoder loses half the pixels). Best-effort —
-        // a host that already set this returns an error, which we ignore.
+        // pixels, not DIPs (on a 4K monitor at 150% scaling DXGI would
+        // report 2560x1440 and the encoder would lose half the pixels).
+        // A host that already set this returns an error, which we ignore.
         let _ = unsafe {
             windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
                 windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -275,9 +306,6 @@ impl EngineBuilder {
                     && m.device_name == self.monitor.device_name
             })
             .unwrap_or(self.monitor.clone());
-        let adapter = monitor.open_adapter(&factory)?;
-        let ctx = D3d11Context::create_on_adapter(adapter)?;
-
         if monitor.width == 0 || monitor.height == 0 {
             return Err(EngineError::AdapterHasNoOutputs {
                 name: monitor.adapter_name.clone(),
@@ -285,57 +313,88 @@ impl EngineBuilder {
             });
         }
 
-        // Capturer/converter/encoder must share the same D3D11 device.
-        // DDA returns textures owned by the device passed to DuplicateOutput;
-        // CopyResource into the keepalive texture is only valid on that same
-        // device. Cloning the COM handles keeps ownership simple while
-        // preserving one underlying ID3D11Device.
-        let capturer = Capturer::new(&ctx, monitor.clone())?;
-        // On a two-GPU laptop the capturer may have moved to the other GPU.
-        let ctx = capturer.d3d11().clone();
-        eprintln!(
-            "[engine] capturing {} with {} on {}",
-            monitor.device_name,
-            capturer.method(),
-            ctx.adapter_name
-        );
-        // Size everything by the frames DDA really delivers. On a rotated
-        // display those are in the mode's unrotated orientation, not the
-        // desktop rectangle's; sizing by the desktop rectangle made every
-        // CopyResource a silent no-op, i.e. a black stream.
-        let frame_mode = capturer.frame_mode();
-        let (width, height) = (frame_mode.width, frame_mode.height);
-        let converter = ColorConverter::new(&ctx, width, height, self.fps)?;
-
-        let backend = MfBackend::new()?;
-        let session = backend.make_session(
-            &ctx,
-            SessionConfig {
-                width,
-                height,
-                fps: self.fps,
-                bitrate_bps: self.bitrate_bps,
-                codec: self.codec,
-                input_format: PixelFormat::Nv12,
-            },
-        )?;
-
-        // Query the user's "SDR content brightness" slider (Windows HDR
-        // settings). When > 1.0, SDR content is placed at scRGB > 1.0
-        // and the tonemap shader has to divide it back down before
-        // clamping. `None` (HDR off, query failed) → assume 1.0, which
-        // is correct for non-HDR captures where the shader path isn't
-        // exercised anyway.
+        let facts = Facts::gather(&factory, &monitor);
+        eprintln!("[route] {}", facts.describe());
+        // "SDR content brightness" (Windows HDR settings): SDR content on
+        // an HDR desktop is placed at scRGB values above 1.0, which the
+        // tonemap shader divides back down. 1.0 when HDR is off.
         let scrgb_sdr_scale =
             crate::sdr_white_level::query_sdr_white_level_scale(&monitor.device_name)
                 .unwrap_or(1.0);
-        eprintln!(
-            "[engine] SDR brightness scale for {}: {:.3} (scRGB SDR-white = {:.0} nits)",
-            monitor.device_name,
-            scrgb_sdr_scale,
-            scrgb_sdr_scale * 80.0,
-        );
 
+        let mut tried = Vec::new();
+        for candidate in route::candidates(&facts, route::forced_method()) {
+            for &codec in &self.codecs {
+                let n = tried.len() + 1;
+                let started = Instant::now();
+                match self.try_route(
+                    &factory,
+                    &monitor,
+                    &facts,
+                    &candidate,
+                    codec,
+                    scrgb_sdr_scale,
+                ) {
+                    Ok(engine) => {
+                        eprintln!(
+                            "[route] try {n}: {candidate}, {codec:?} -> ok, first frame in {} ms",
+                            started.elapsed().as_millis()
+                        );
+                        return Ok(engine);
+                    }
+                    Err((stage, e)) => {
+                        eprintln!("[route] try {n}: {candidate}, {codec:?} -> {stage} failed: {e}");
+                        tried.push(format!("{n}) {candidate}, {codec:?}: {stage}: {e}"));
+                        // The capture failed: another codec won't help.
+                        if stage == Stage::Capture {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Err(EngineError::NoRoute {
+            display: monitor.device_name.clone(),
+            tried: tried.join("; "),
+        })
+    }
+
+    fn try_route(
+        &self,
+        factory: &windows::Win32::Graphics::Dxgi::IDXGIFactory6,
+        monitor: &MonitorInfo,
+        facts: &Facts,
+        candidate: &Candidate,
+        codec: Codec,
+        scrgb_sdr_scale: f32,
+    ) -> Result<Engine, (Stage, EngineError)> {
+        let capture = |e| (Stage::Capture, e);
+        let encode = |e| (Stage::Encode, e);
+        let adapter = route::adapter_by_luid(factory, candidate.gpu.luid).map_err(capture)?;
+        let ctx = D3d11Context::create_on_adapter(adapter).map_err(capture)?;
+        let capturer = Capturer::open(&ctx, monitor.clone(), candidate.method, facts.setup_key())
+            .map_err(capture)?;
+        // Size everything by the frames the capturer really delivers. On a
+        // rotated display those are in the mode's unrotated orientation,
+        // not the desktop rectangle's.
+        let frame_mode = capturer.frame_mode();
+        let (width, height) = (frame_mode.width, frame_mode.height);
+        let converter = ColorConverter::new(&ctx, width, height, self.fps).map_err(encode)?;
+        let session = MfBackend::new()
+            .and_then(|b| {
+                b.make_session(
+                    &ctx,
+                    SessionConfig {
+                        width,
+                        height,
+                        fps: self.fps,
+                        bitrate_bps: self.bitrate_bps,
+                        codec,
+                        input_format: PixelFormat::Nv12,
+                    },
+                )
+            })
+            .map_err(encode)?;
         let pipeline = Pipeline::start(
             ctx,
             capturer,
@@ -350,13 +409,46 @@ impl EngineBuilder {
                 pts_epoch: self.pts_epoch.unwrap_or_else(Instant::now),
                 scrgb_sdr_scale,
             },
-        )?;
-
+        )
+        .map_err(encode)?;
+        // Dropping the pipeline on failure stops its thread.
+        pipeline
+            .wait_first_packet(FIRST_PACKET_TIMEOUT)
+            .map_err(|e| (Stage::Run, e))?;
         Ok(Engine {
-            monitor,
+            monitor: monitor.clone(),
             frame_size: (width, height),
             frame_rotation: frame_mode.rotation,
+            codec,
+            route: format!("{candidate}, {codec:?}"),
             pipeline: Some(pipeline),
+        })
+    }
+}
+
+/// How long a route has to deliver its first encoded frame. Duplication's
+/// first frame usually comes at once, an idle display's keepalive frame
+/// after one acquire timeout; encoders take tens of milliseconds to warm
+/// up.
+#[cfg(windows)]
+const FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Where a route failed.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Capture,
+    Encode,
+    Run,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Capture => "capture",
+            Self::Encode => "encoder",
+            Self::Run => "first frame",
         })
     }
 }

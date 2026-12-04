@@ -24,17 +24,9 @@
 //!
 //! There is no DXGI shortcut for this — the DXGI output desc reports
 //! the panel's HDR capability, not the user's brightness preference.
-//! The information lives in `DisplayConfigGetDeviceInfo` with type
-//! `DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL`. We:
-//!   1. `GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS)` for sizes.
-//!   2. `QueryDisplayConfig` to get path + mode arrays.
-//!   3. Walk each path, call `DisplayConfigGetDeviceInfo` with
-//!      `DISPLAYCONFIG_GET_SOURCE_NAME` to read the GDI device name
-//!      (`\\.\DISPLAYn`).
-//!   4. Match against the requested `device_name`; on a hit, call
-//!      `DisplayConfigGetDeviceInfo` with `GET_SDR_WHITE_LEVEL`.
-//!   5. Returned `SDRWhiteLevel` is in units where 1000 = 80 nits.
-//!      Scale factor = `level / 1000`.
+//! It is `DisplayConfigGetDeviceInfo(GET_SDR_WHITE_LEVEL)` on the
+//! display's active path (found by [`crate::display_config::active_path`]),
+//! in units where 1000 = 80 nits.
 //!
 //! On any failure the caller defaults to 1.0 (slider-at-default
 //! assumption) — silent fallback is preferable to refusing to start.
@@ -42,10 +34,8 @@
 use std::mem::size_of;
 
 use windows::Win32::Devices::Display::{
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    DisplayConfigGetDeviceInfo, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_SDR_WHITE_LEVEL,
 };
 
 /// Query the SDR-white-level multiplier for the monitor matching
@@ -61,106 +51,25 @@ use windows::Win32::Devices::Display::{
 /// path, or HDR isn't on for this output, in which case the question
 /// doesn't apply). Caller should treat `None` as "use 1.0".
 pub fn query_sdr_white_level_scale(device_name: &str) -> Option<f32> {
-    // Step 1: how many paths and modes does this system have right now?
-    let mut path_count: u32 = 0;
-    let mut mode_count: u32 = 0;
-    let r = unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    let path = crate::display_config::active_path(device_name)?;
+    // The SDR white level is an attribute of the path's target.
+    let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        SDRWhiteLevel: 0,
     };
-    if r.is_err() || path_count == 0 {
+    // Fails when the output isn't in HDR mode, where the question doesn't
+    // apply; the caller uses 1.0 then.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header) } != 0 {
         return None;
     }
-
-    // Step 2: pull the active path + mode arrays.
-    let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> =
-        vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
-        vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-    let r = unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-    };
-    if r.is_err() {
-        return None;
-    }
-    paths.truncate(path_count as usize);
-
-    // Step 3 + 4: walk paths, find the one whose source device name
-    // matches `device_name`, then ask for its SDR white level.
-    for path in paths.iter() {
-        // Pull the GDI device name for this source.
-        let mut source_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: path.sourceInfo.adapterId,
-                id: path.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        // `DisplayConfigGetDeviceInfo` returns 0 (ERROR_SUCCESS) on
-        // success, non-zero error code otherwise. We don't propagate —
-        // a single missing path doesn't mean the whole query failed.
-        let rc = unsafe { DisplayConfigGetDeviceInfo(&mut source_name.header as *mut _) };
-        if rc != 0 {
-            continue;
-        }
-
-        // Convert the wide GDI name to a Rust string. The buffer is
-        // null-terminated; use the position of the first NUL.
-        let gdi_name = wide_to_string(&source_name.viewGdiDeviceName);
-        if gdi_name != device_name {
-            continue;
-        }
-
-        // Found our path. Now ask for the SDR white level on the
-        // SAME source (note: SDRWhiteLevel is a SOURCE attribute,
-        // queried with the source's adapterId+id). Windows
-        // documentation calls this out explicitly — it doesn't go on
-        // the target.
-        let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-                size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
-                // GET_SDR_WHITE_LEVEL is queried against the TARGET,
-                // not the source. Use targetInfo's adapterId + id.
-                adapterId: path.targetInfo.adapterId,
-                id: path.targetInfo.id,
-            },
-            SDRWhiteLevel: 0,
-        };
-        let rc = unsafe { DisplayConfigGetDeviceInfo(&mut sdr.header as *mut _) };
-        if rc != 0 {
-            // Most likely: the output isn't in HDR mode, in which case
-            // SDR white level isn't a meaningful query. Log and treat
-            // as scale=1.0 (which is what the caller defaults to on
-            // None).
-            return None;
-        }
-
-        // The returned value is in units where 1000 = 80 nits.
-        // scale = SDRWhiteLevel_nits / 80 = level / 1000.
-        let scale = (sdr.SDRWhiteLevel as f32) / 1000.0;
-        // Sanity-clamp. Windows allows values < 1000 (slider below
-        // default) but the realistic range is roughly [0.5, 8.0].
-        let clamped = scale.clamp(0.1, 16.0);
-        return Some(clamped);
-    }
-
-    None
-}
-
-/// Convert a fixed-size wide character buffer (null-terminated) into a
-/// Rust `String`. Stops at the first NUL.
-fn wide_to_string(buf: &[u16]) -> String {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len])
+    // In units where 1000 = 80 nits. Windows allows values below 1000;
+    // the realistic range is about 0.5 to 8.
+    Some((sdr.SDRWhiteLevel as f32 / 1000.0).clamp(0.1, 16.0))
 }
 
 #[cfg(test)]
