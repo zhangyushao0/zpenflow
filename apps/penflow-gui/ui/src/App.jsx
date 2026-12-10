@@ -969,6 +969,9 @@ export default function App() {
     const [vmultiInstalled, setVmultiInstalled] = useState(true);
     const [vmultiInstalling, setVmultiInstalling] = useState(false);
     const [vmultiInstallError, setVmultiInstallError] = useState("");
+    // Hardware ID of another tablet driver's VMulti (Huion / Gaomon) when
+    // it sits where Penflow's should be; "" when there is none.
+    const [vmultiOther, setVmultiOther] = useState("");
     // Skip the first auto-save pass so loading settings from disk doesn't
     // immediately round-trip them back.
     const skipNextAutoSaveRef = useRef(true);
@@ -997,6 +1000,7 @@ export default function App() {
             try { setStatus(await invoke("get_status")); } catch {}
             try { setVddInstalled(await invoke("is_vdd_installed")); } catch {}
             try { setVmultiInstalled(await invoke("is_vmulti_installed")); } catch {}
+            try { setVmultiOther((await invoke("vmulti_other_driver")) ?? ""); } catch {}
         })();
         const unlistenP = listen("service-state", (ev) => setStatus(ev.payload));
         return () => { unlistenP.then((fn) => fn()).catch(() => {}); };
@@ -1129,8 +1133,13 @@ export default function App() {
             {!vmultiInstalled && (
                 <MessageBar intent={vmultiInstallError ? "error" : "warning"}>
                     <MessageBarBody>
-                        <MessageBarTitle>{vmultiInstallError ? t("penFailed") : t("penMissing")}</MessageBarTitle>
-                        <span className={styles.wrap}>{vmultiInstallError || t("penMissingBody")}</span>
+                        <MessageBarTitle>
+                            {vmultiInstallError ? t("penFailed") : vmultiOther ? t("penOther") : t("penMissing")}
+                        </MessageBarTitle>
+                        <span className={styles.wrap}>
+                            {vmultiInstallError
+                                || (vmultiOther ? t("penOtherBody", { id: vmultiOther }) : t("penMissingBody"))}
+                        </span>
                     </MessageBarBody>
                     <MessageBarActions>
                         {vmultiInstalling ? (

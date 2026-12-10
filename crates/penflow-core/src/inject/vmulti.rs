@@ -40,6 +40,13 @@
 //! && ProductID==0xBACC && HidP_GetCaps().OutputReportByteLength==65`.
 //! That picks the "control" collection — the one we write reports to.
 //!
+//! Other tablet drivers (Huion / Gaomon) ship their own VMulti build with
+//! the same VID/PID. Their control collection rejects our reports
+//! (`ERROR_INVALID_FUNCTION`), so [`VMultiPen::open`] writes one harmless
+//! report (pen out of range) to each match and skips the ones that refuse
+//! it. [`VMultiPen::presence`] tells the two apart by hardware ID, without
+//! writing.
+//!
 //! References:
 //!   - `research/VoiDPlugins/src/VoiDPlugins.Library/VMulti/Device/`
 //!     (struct layouts ported from C# verbatim)
@@ -52,9 +59,10 @@ use std::mem::size_of;
 
 use windows::core::PCWSTR;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    CM_DRP_HARDWAREID, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
@@ -150,10 +158,46 @@ pub enum VMultiError {
         VMULTI_PID
     )]
     NotFound,
+    /// A device with VMulti's VID/PID exists but rejects pen reports. It
+    /// belongs to another tablet driver (Huion / Gaomon ship a VMulti of
+    /// their own); Penflow's VMulti isn't installed or isn't running.
+    #[error("a VMulti device from another driver rejects pen reports ({0})")]
+    Rejected(windows::core::Error),
     /// Win32 surface error during enumeration or I/O.
     #[error("Win32: {0}")]
     Win32(#[from] windows::core::Error),
 }
+
+/// The hardware ID of the device Penflow's bundled VMulti creates.
+const PENFLOW_HARDWARE_ID: &str = "pentablet\\hid";
+
+/// Whose VMulti device is installed ([`VMultiPen::presence`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VMultiPresence {
+    /// Penflow's (hardware ID `pentablet\hid`).
+    Penflow,
+    /// Only another driver's, with this hardware ID. Huion / Gaomon tablet
+    /// drivers ship a VMulti with the same service name and file name as
+    /// Penflow's, so installing Penflow's replaces theirs.
+    Other(String),
+    /// None.
+    Missing,
+}
+
+/// The probe report: no tip, no buttons, pen out of range. A pen that
+/// isn't in range stays out of range, so writing it changes nothing.
+const OUT_OF_RANGE: VMultiPenSample = VMultiPenSample {
+    x: 0,
+    y: 0,
+    pressure: 0,
+    tilt_x_deg: 0,
+    tilt_y_deg: 0,
+    tip_down: false,
+    barrel: false,
+    eraser: false,
+    inverted: false,
+    in_range: false,
+};
 
 /// Open handle to the VMulti control endpoint plus a reusable 65-byte
 /// scratch buffer. Created at session init; dropped on session end.
@@ -171,116 +215,53 @@ impl VMultiPen {
     /// write. Returns `VMultiError::NotFound` if no matching HID device
     /// is present — the typical "driver not installed" case the caller
     /// should surface to the user with an install prompt.
+    ///
+    /// Each match gets one pen-out-of-range report; a device that rejects
+    /// it is skipped ([`VMultiError::Rejected`] if nothing else matched).
     pub fn open() -> Result<Self, VMultiError> {
-        let hid_guid = unsafe { HidD_GetHidGuid() };
-
-        let devinfo: HDEVINFO = unsafe {
-            SetupDiGetClassDevsW(
-                Some(&hid_guid),
-                PCWSTR::null(),
-                None,
-                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-            )?
-        };
-
-        let mut found: Option<HANDLE> = None;
-
-        // Enumerate interfaces. Each interface is one HID collection; a
-        // single VMulti device contributes several (control + per-report
-        // ID children). We want the one whose attributes match VID/PID
-        // AND whose output-report length is 65 — that's the control
-        // collection we write all reports to.
-        let mut index: u32 = 0;
-        loop {
-            let mut if_data = SP_DEVICE_INTERFACE_DATA {
-                cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
-                ..Default::default()
+        let mut found: Option<Self> = None;
+        let mut rejected: Option<windows::core::Error> = None;
+        for_each_control(|handle, _| {
+            let mut pen = Self {
+                handle,
+                buf: [0u8; REPORT_BUF_LEN],
             };
-            if unsafe { SetupDiEnumDeviceInterfaces(devinfo, None, &hid_guid, index, &mut if_data) }
-                .is_err()
-            {
-                // ERROR_NO_MORE_ITEMS — done enumerating.
-                break;
+            match pen.write_pen(&OUT_OF_RANGE) {
+                Ok(()) => {
+                    found = Some(pen);
+                    true
+                }
+                // Dropping `pen` closes the handle.
+                Err(VMultiError::Win32(e)) => {
+                    rejected = Some(e);
+                    false
+                }
+                Err(_) => false,
             }
-            index += 1;
-
-            // First call: get required buffer size for the detail struct.
-            let mut required: u32 = 0;
-            let _ = unsafe {
-                SetupDiGetDeviceInterfaceDetailW(
-                    devinfo,
-                    &if_data,
-                    None,
-                    0,
-                    Some(&mut required),
-                    None,
-                )
-            };
-            if required == 0 {
-                continue;
-            }
-
-            // Allocate a properly-aligned buffer. SP_DEVICE_INTERFACE_DETAIL_DATA_W's
-            // cbSize must be set to the FIXED part size (offsetof(DevicePath)) = 8
-            // on x64 / 6 on x86, per MSDN. windows-rs ships the right struct;
-            // we set cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() which
-            // is the documented value the kernel accepts.
-            let mut detail_buf: Vec<u8> = vec![0u8; required as usize];
-            let detail = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-            unsafe {
-                (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-            }
-
-            if unsafe {
-                SetupDiGetDeviceInterfaceDetailW(
-                    devinfo,
-                    &if_data,
-                    Some(detail),
-                    required,
-                    None,
-                    None,
-                )
-            }
-            .is_err()
-            {
-                continue;
-            }
-
-            // DevicePath is a flexible-array-member; PCWSTR points at it.
-            let path_ptr = unsafe { (*detail).DevicePath.as_ptr() };
-            let path = PCWSTR(path_ptr);
-
-            let handle = match unsafe {
-                CreateFileW(
-                    path,
-                    (GENERIC_READ | GENERIC_WRITE).0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
-                    None,
-                )
-            } {
-                Ok(h) => h,
-                Err(_) => continue, // Permission / busy / not openable — skip.
-            };
-
-            if !matches_vmulti_control(handle) {
-                let _ = unsafe { CloseHandle(handle) };
-                continue;
-            }
-
-            found = Some(handle);
-            break;
+        })?;
+        match (found, rejected) {
+            (Some(pen), _) => Ok(pen),
+            (None, Some(e)) => Err(VMultiError::Rejected(e)),
+            (None, None) => Err(VMultiError::NotFound),
         }
+    }
 
-        let _ = unsafe { SetupDiDestroyDeviceInfoList(devinfo) };
-
-        let handle = found.ok_or(VMultiError::NotFound)?;
-        Ok(Self {
-            handle,
-            buf: [0u8; REPORT_BUF_LEN],
-        })
+    /// Whose VMulti is installed, told apart by the hardware ID of the
+    /// device the control collection belongs to. Writes nothing, so it is
+    /// safe to call during a session.
+    pub fn presence() -> VMultiPresence {
+        // PENFLOW_VMULTI_PRETEND_OTHER=<hardware id> reports another
+        // driver's VMulti, to check the GUI's guidance without one.
+        if let Ok(id) = std::env::var("PENFLOW_VMULTI_PRETEND_OTHER") {
+            return VMultiPresence::Other(id);
+        }
+        let mut devices = Vec::new();
+        let _ = for_each_control(|handle, devinst| {
+            let _ = unsafe { CloseHandle(handle) };
+            devices.push(parent_hardware_ids(devinst));
+            false
+        });
+        classify(&devices)
     }
 
     /// Send one extended digitizer report. Pressure is clamped to
@@ -336,6 +317,145 @@ impl Drop for VMultiPen {
     }
 }
 
+/// Penflow's if any device has its hardware ID, else the first other
+/// device's first hardware ID. One entry per control collection found.
+fn classify(devices: &[Vec<String>]) -> VMultiPresence {
+    if devices.iter().any(|ids| {
+        ids.iter()
+            .any(|id| id.eq_ignore_ascii_case(PENFLOW_HARDWARE_ID))
+    }) {
+        return VMultiPresence::Penflow;
+    }
+    match devices.first() {
+        Some(ids) => VMultiPresence::Other(ids.first().cloned().unwrap_or_else(|| "?".into())),
+        None => VMultiPresence::Missing,
+    }
+}
+
+/// Call `f` with an open read/write handle to every HID collection that
+/// matches VMulti's control endpoint, and the device instance of that
+/// collection. `f` owns the handle (close it or keep it) and returns `true`
+/// to stop.
+fn for_each_control(mut f: impl FnMut(HANDLE, u32) -> bool) -> windows::core::Result<()> {
+    let hid_guid = unsafe { HidD_GetHidGuid() };
+    let devinfo: HDEVINFO = unsafe {
+        SetupDiGetClassDevsW(
+            Some(&hid_guid),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )?
+    };
+    // Each interface is one HID collection; a single VMulti device
+    // contributes several (control + per-report ID children). The control
+    // collection matches VID/PID and has a 65-byte output report.
+    let mut index: u32 = 0;
+    loop {
+        let mut if_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe { SetupDiEnumDeviceInterfaces(devinfo, None, &hid_guid, index, &mut if_data) }
+            .is_err()
+        {
+            // ERROR_NO_MORE_ITEMS — done enumerating.
+            break;
+        }
+        index += 1;
+
+        // First call: get required buffer size for the detail struct.
+        let mut required: u32 = 0;
+        let _ = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(devinfo, &if_data, None, 0, Some(&mut required), None)
+        };
+        if required == 0 {
+            continue;
+        }
+        // cbSize is the fixed part's size, as documented; the buffer holds
+        // the variable-length DevicePath after it.
+        let mut detail_buf: Vec<u8> = vec![0u8; required as usize];
+        let detail = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        unsafe {
+            (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        }
+        let mut dev_data = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                devinfo,
+                &if_data,
+                Some(detail),
+                required,
+                None,
+                Some(&mut dev_data),
+            )
+        }
+        .is_err()
+        {
+            continue;
+        }
+
+        // DevicePath is a flexible-array-member; PCWSTR points at it.
+        let path = PCWSTR(unsafe { (*detail).DevicePath.as_ptr() });
+        let handle = match unsafe {
+            CreateFileW(
+                path,
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => continue, // Permission / busy / not openable — skip.
+        };
+        if !matches_vmulti_control(handle) {
+            let _ = unsafe { CloseHandle(handle) };
+            continue;
+        }
+        if f(handle, dev_data.DevInst) {
+            break;
+        }
+    }
+    let _ = unsafe { SetupDiDestroyDeviceInfoList(devinfo) };
+    Ok(())
+}
+
+/// Hardware IDs of the parent of device instance `devinst`: for a HID
+/// collection, the VMulti device itself (`pentablet\hid` for Penflow's,
+/// `huion\tablethid` for Huion / Gaomon's).
+fn parent_hardware_ids(devinst: u32) -> Vec<String> {
+    let mut parent = 0u32;
+    if unsafe { CM_Get_Parent(&mut parent, devinst, 0) } != CR_SUCCESS {
+        return Vec::new();
+    }
+    let mut buf = [0u16; 1024];
+    let mut len = std::mem::size_of_val(&buf) as u32;
+    if unsafe {
+        CM_Get_DevNode_Registry_PropertyW(
+            parent,
+            CM_DRP_HARDWAREID,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            &mut len,
+            0,
+        )
+    } != CR_SUCCESS
+    {
+        return Vec::new();
+    }
+    let chars = (len as usize / 2).min(buf.len());
+    String::from_utf16_lossy(&buf[..chars])
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// `true` if the opened HID file's attributes + capabilities match the
 /// VMulti control endpoint (VID/PID + 65-byte output report).
 fn matches_vmulti_control(handle: HANDLE) -> bool {
@@ -365,6 +485,30 @@ fn matches_vmulti_control(handle: HANDLE) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs Penflow's VMulti installed: `open` probes it and keeps it,
+    /// `presence` recognises it. The probe is an out-of-range report, so the
+    /// cursor doesn't move.
+    #[test]
+    fn classify_prefers_penflow_and_names_the_other_driver() {
+        let ours = vec!["PENTABLET\\HID".to_string()];
+        let huion = vec!["huion\\tablethid".to_string()];
+        assert_eq!(classify(&[]), VMultiPresence::Missing);
+        assert_eq!(
+            classify(std::slice::from_ref(&huion)),
+            VMultiPresence::Other("huion\\tablethid".into())
+        );
+        assert_eq!(classify(&[huion, ours]), VMultiPresence::Penflow);
+        assert_eq!(classify(&[vec![]]), VMultiPresence::Other("?".into()));
+    }
+
+    #[test]
+    #[ignore = "needs the VMulti driver"]
+    fn open_probes_and_keeps_a_working_vmulti() {
+        assert_eq!(VMultiPen::presence(), VMultiPresence::Penflow);
+        let mut pen = VMultiPen::open().expect("open");
+        pen.write_pen(&OUT_OF_RANGE).expect("write after open");
+    }
 
     /// Serialise a known sample and verify the byte layout matches the
     /// VMulti / VoiDPlugins reference (Pack=1 sequential struct).
