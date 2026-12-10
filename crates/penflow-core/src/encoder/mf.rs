@@ -132,7 +132,7 @@ impl MfSession {
         // 1. Pick the right MFT for our adapter + codec (gate-1 vendor-ID
         //    match plus subtype filter so we get NVIDIA's H.264 MFT vs the
         //    HEVC one based on `cfg.codec`).
-        let transform = create_encoder_mft(ctx.adapter_vendor_id, ctx.adapter_luid, cfg.codec)?;
+        let transform = create_encoder_mft(ctx, cfg.codec)?;
 
         // 2. Async-unlock BEFORE anything else (gate-1 finding).
         let attrs = unsafe { transform.GetAttributes()? };
@@ -620,13 +620,15 @@ unsafe impl Send for SendShutdown {}
 /// Hyper-V GPU partition the NVIDIA MFTs aren't registered at all, and
 /// there Microsoft's DX12 encoders are the right choice.
 ///
+/// If activating the vendor's listed MFT fails, step 3 is tried before
+/// giving up.
+///
 /// `PENFLOW_MF_HIDE_LISTED_VENDOR=1` ignores the vendor's MFTs in both
 /// lists, to exercise step 3 on machines where enumeration works.
-fn create_encoder_mft(
-    adapter_vendor_id: u32,
-    adapter_luid: i64,
-    codec: Codec,
-) -> EngineResult<IMFTransform> {
+/// `PENFLOW_MF_FAIL_ACTIVATE=1` makes activation fail with
+/// `MF_E_GRL_VERSION_TOO_LOW`, to exercise the fallback after it.
+fn create_encoder_mft(ctx: &D3d11Context, codec: Codec) -> EngineResult<IMFTransform> {
+    let (adapter_vendor_id, adapter_luid) = (ctx.adapter_vendor_id, ctx.adapter_luid);
     let target_tag = format!("VEN_{:04X}", adapter_vendor_id);
     let hide_listed = std::env::var("PENFLOW_MF_HIDE_LISTED_VENDOR").is_ok_and(|v| v == "1");
     let vendor_match = |a: &IMFActivate| {
@@ -659,9 +661,42 @@ fn create_encoder_mft(
             }
         }
     }
-    let (pick, via, _) = picked.ok_or(EngineError::NoCompatibleEncoder)?;
+    let (pick, via, is_vendor) = picked.ok_or(EngineError::NoCompatibleEncoder)?;
     log_pick(pick, codec, via, on_gpu.len(), default.len());
-    unsafe { pick.ActivateObject() }.api("IMFActivate::ActivateObject (encoder MFT)")
+    let activated = if std::env::var("PENFLOW_MF_FAIL_ACTIVATE").is_ok_and(|v| v == "1") {
+        Err(windows::core::Error::from(MF_E_GRL_VERSION_TOO_LOW))
+    } else {
+        unsafe { pick.ActivateObject() }
+    };
+    let err = match activated {
+        Ok(transform) => return Ok(transform),
+        Err(e) => e,
+    };
+    // Activation runs Media Foundation's merit check, which validates the
+    // MFT's certificate against the system GRL. On some machines that check
+    // fails (MF_E_GRL_VERSION_TOO_LOW, even on a fully updated Windows 10
+    // 22H2), although the MFT itself works. Creating the vendor's MFT from
+    // its CLSID skips that check.
+    super::mf_diag::log_activation_failure(pick, &ctx.adapter, &err);
+    if is_vendor {
+        eprintln!(
+            "[mf] activating the {codec:?} encoder failed ({err}); creating the registered {target_tag} MFT directly"
+        );
+        match create_registered_vendor_mft(codec, &target_tag) {
+            Ok(Some((transform, name))) => {
+                eprintln!("[mf] {codec:?} encoder: \"{name}\" ({target_tag}) created from its registration");
+                if let Ok(clsid) = unsafe { pick.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) } {
+                    super::mf_diag::log_merit(&transform, &clsid);
+                }
+                return Ok(transform);
+            }
+            Ok(None) => eprintln!("[mf] no registered {target_tag} {codec:?} encoder found"),
+            Err(e) => {
+                eprintln!("[mf] creating a registered {target_tag} {codec:?} encoder failed: {e}")
+            }
+        }
+    }
+    Err(err).api("IMFActivate::ActivateObject (encoder MFT)")
 }
 
 /// Encoder preference: the adapter vendor's MFT bound to the capture
@@ -1539,9 +1574,7 @@ mod tests {
         ] {
             for (pname, profile) in profiles {
                 for level in [None, Some(51u32), Some(52), Some(60), Some(62)] {
-                    let transform =
-                        create_encoder_mft(ctx.adapter_vendor_id, ctx.adapter_luid, Codec::H264)
-                            .unwrap();
+                    let transform = create_encoder_mft(&ctx, Codec::H264).unwrap();
                     let attrs = unsafe { transform.GetAttributes().unwrap() };
                     let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
                     let dev_mgr = create_dev_mgr(&ctx).unwrap();
