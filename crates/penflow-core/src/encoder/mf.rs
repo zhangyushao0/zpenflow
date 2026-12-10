@@ -132,7 +132,7 @@ impl MfSession {
         // 1. Pick the right MFT for our adapter + codec (gate-1 vendor-ID
         //    match plus subtype filter so we get NVIDIA's H.264 MFT vs the
         //    HEVC one based on `cfg.codec`).
-        let transform = create_encoder_mft(ctx.adapter_vendor_id, ctx.adapter_luid, cfg.codec)?;
+        let transform = create_encoder_mft(ctx, cfg.codec)?;
 
         // 2. Async-unlock BEFORE anything else (gate-1 finding).
         let attrs = unsafe { transform.GetAttributes()? };
@@ -627,11 +627,8 @@ unsafe impl Send for SendShutdown {}
 /// lists, to exercise step 3 on machines where enumeration works.
 /// `PENFLOW_MF_FAIL_ACTIVATE=1` makes activation fail with
 /// `MF_E_GRL_VERSION_TOO_LOW`, to exercise the fallback after it.
-fn create_encoder_mft(
-    adapter_vendor_id: u32,
-    adapter_luid: i64,
-    codec: Codec,
-) -> EngineResult<IMFTransform> {
+fn create_encoder_mft(ctx: &D3d11Context, codec: Codec) -> EngineResult<IMFTransform> {
+    let (adapter_vendor_id, adapter_luid) = (ctx.adapter_vendor_id, ctx.adapter_luid);
     let target_tag = format!("VEN_{:04X}", adapter_vendor_id);
     let hide_listed = std::env::var("PENFLOW_MF_HIDE_LISTED_VENDOR").is_ok_and(|v| v == "1");
     let vendor_match = |a: &IMFActivate| {
@@ -680,6 +677,7 @@ fn create_encoder_mft(
     // fails (MF_E_GRL_VERSION_TOO_LOW, even on a fully updated Windows 10
     // 22H2), although the MFT itself works. Creating the vendor's MFT from
     // its CLSID skips that check.
+    super::mf_diag::log_activation_failure(pick, &ctx.adapter, &err);
     if is_vendor {
         eprintln!(
             "[mf] activating the {codec:?} encoder failed ({err}); creating the registered {target_tag} MFT directly"
@@ -687,6 +685,9 @@ fn create_encoder_mft(
         match create_registered_vendor_mft(codec, &target_tag) {
             Ok(Some((transform, name))) => {
                 eprintln!("[mf] {codec:?} encoder: \"{name}\" ({target_tag}) created from its registration");
+                if let Ok(clsid) = unsafe { pick.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) } {
+                    super::mf_diag::log_merit(&transform, &clsid);
+                }
                 return Ok(transform);
             }
             Ok(None) => eprintln!("[mf] no registered {target_tag} {codec:?} encoder found"),
@@ -1573,9 +1574,7 @@ mod tests {
         ] {
             for (pname, profile) in profiles {
                 for level in [None, Some(51u32), Some(52), Some(60), Some(62)] {
-                    let transform =
-                        create_encoder_mft(ctx.adapter_vendor_id, ctx.adapter_luid, Codec::H264)
-                            .unwrap();
+                    let transform = create_encoder_mft(&ctx, Codec::H264).unwrap();
                     let attrs = unsafe { transform.GetAttributes().unwrap() };
                     let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
                     let dev_mgr = create_dev_mgr(&ctx).unwrap();

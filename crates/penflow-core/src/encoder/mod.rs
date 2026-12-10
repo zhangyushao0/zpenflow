@@ -9,6 +9,8 @@
 #[cfg(windows)]
 pub mod level;
 pub mod mf;
+#[cfg(windows)]
+mod mf_diag;
 pub mod sps_patcher;
 pub mod stall;
 
