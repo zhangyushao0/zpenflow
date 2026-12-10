@@ -620,8 +620,13 @@ unsafe impl Send for SendShutdown {}
 /// Hyper-V GPU partition the NVIDIA MFTs aren't registered at all, and
 /// there Microsoft's DX12 encoders are the right choice.
 ///
+/// If activating the vendor's listed MFT fails, step 3 is tried before
+/// giving up.
+///
 /// `PENFLOW_MF_HIDE_LISTED_VENDOR=1` ignores the vendor's MFTs in both
 /// lists, to exercise step 3 on machines where enumeration works.
+/// `PENFLOW_MF_FAIL_ACTIVATE=1` makes activation fail with
+/// `MF_E_GRL_VERSION_TOO_LOW`, to exercise the fallback after it.
 fn create_encoder_mft(
     adapter_vendor_id: u32,
     adapter_luid: i64,
@@ -659,9 +664,38 @@ fn create_encoder_mft(
             }
         }
     }
-    let (pick, via, _) = picked.ok_or(EngineError::NoCompatibleEncoder)?;
+    let (pick, via, is_vendor) = picked.ok_or(EngineError::NoCompatibleEncoder)?;
     log_pick(pick, codec, via, on_gpu.len(), default.len());
-    unsafe { pick.ActivateObject() }.api("IMFActivate::ActivateObject (encoder MFT)")
+    let activated = if std::env::var("PENFLOW_MF_FAIL_ACTIVATE").is_ok_and(|v| v == "1") {
+        Err(windows::core::Error::from(MF_E_GRL_VERSION_TOO_LOW))
+    } else {
+        unsafe { pick.ActivateObject() }
+    };
+    let err = match activated {
+        Ok(transform) => return Ok(transform),
+        Err(e) => e,
+    };
+    // Activation runs Media Foundation's merit check, which validates the
+    // MFT's certificate against the system GRL. On some machines that check
+    // fails (MF_E_GRL_VERSION_TOO_LOW, even on a fully updated Windows 10
+    // 22H2), although the MFT itself works. Creating the vendor's MFT from
+    // its CLSID skips that check.
+    if is_vendor {
+        eprintln!(
+            "[mf] activating the {codec:?} encoder failed ({err}); creating the registered {target_tag} MFT directly"
+        );
+        match create_registered_vendor_mft(codec, &target_tag) {
+            Ok(Some((transform, name))) => {
+                eprintln!("[mf] {codec:?} encoder: \"{name}\" ({target_tag}) created from its registration");
+                return Ok(transform);
+            }
+            Ok(None) => eprintln!("[mf] no registered {target_tag} {codec:?} encoder found"),
+            Err(e) => {
+                eprintln!("[mf] creating a registered {target_tag} {codec:?} encoder failed: {e}")
+            }
+        }
+    }
+    Err(err).api("IMFActivate::ActivateObject (encoder MFT)")
 }
 
 /// Encoder preference: the adapter vendor's MFT bound to the capture
