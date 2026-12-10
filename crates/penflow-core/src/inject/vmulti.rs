@@ -40,6 +40,12 @@
 //! && ProductID==0xBACC && HidP_GetCaps().OutputReportByteLength==65`.
 //! That picks the "control" collection — the one we write reports to.
 //!
+//! Other tablet drivers (Huion / Gaomon) ship their own VMulti build with
+//! the same VID/PID. Their control collection rejects our reports
+//! (`ERROR_INVALID_FUNCTION`), so [`VMultiPen::open`] writes one harmless
+//! report (pen out of range) to each match and skips the ones that refuse
+//! it. [`VMultiPen::present`] only looks for a match, without writing.
+//!
 //! References:
 //!   - `research/VoiDPlugins/src/VoiDPlugins.Library/VMulti/Device/`
 //!     (struct layouts ported from C# verbatim)
@@ -150,10 +156,30 @@ pub enum VMultiError {
         VMULTI_PID
     )]
     NotFound,
+    /// A device with VMulti's VID/PID exists but rejects pen reports. It
+    /// belongs to another tablet driver (Huion / Gaomon ship a VMulti of
+    /// their own); Penflow's VMulti isn't installed or isn't running.
+    #[error("a VMulti device from another driver rejects pen reports ({0})")]
+    Rejected(windows::core::Error),
     /// Win32 surface error during enumeration or I/O.
     #[error("Win32: {0}")]
     Win32(#[from] windows::core::Error),
 }
+
+/// The probe report: no tip, no buttons, pen out of range. A pen that
+/// isn't in range stays out of range, so writing it changes nothing.
+const OUT_OF_RANGE: VMultiPenSample = VMultiPenSample {
+    x: 0,
+    y: 0,
+    pressure: 0,
+    tilt_x_deg: 0,
+    tilt_y_deg: 0,
+    tip_down: false,
+    barrel: false,
+    eraser: false,
+    inverted: false,
+    in_range: false,
+};
 
 /// Open handle to the VMulti control endpoint plus a reusable 65-byte
 /// scratch buffer. Created at session init; dropped on session end.
@@ -171,7 +197,24 @@ impl VMultiPen {
     /// write. Returns `VMultiError::NotFound` if no matching HID device
     /// is present — the typical "driver not installed" case the caller
     /// should surface to the user with an install prompt.
+    ///
+    /// Each match gets one pen-out-of-range report; a device that rejects
+    /// it is skipped ([`VMultiError::Rejected`] if nothing else matched).
     pub fn open() -> Result<Self, VMultiError> {
+        Self::scan(true).map(|p| p.expect("probing scan returns a device"))
+    }
+
+    /// Whether any device with VMulti's control endpoint is present,
+    /// Penflow's or another driver's. Writes nothing, so it is safe to call
+    /// during a session.
+    pub fn present() -> bool {
+        matches!(Self::scan(false), Ok(_) | Err(VMultiError::Rejected(_)))
+    }
+
+    /// Find the control collection. With `probe`, return the first one
+    /// that accepts a report; without, return `Ok(None)` at the first
+    /// match.
+    fn scan(probe: bool) -> Result<Option<Self>, VMultiError> {
         let hid_guid = unsafe { HidD_GetHidGuid() };
 
         let devinfo: HDEVINFO = unsafe {
@@ -183,7 +226,9 @@ impl VMultiPen {
             )?
         };
 
-        let mut found: Option<HANDLE> = None;
+        let mut found: Option<Self> = None;
+        let mut matched = false;
+        let mut rejected: Option<windows::core::Error> = None;
 
         // Enumerate interfaces. Each interface is one HID collection; a
         // single VMulti device contributes several (control + per-report
@@ -269,18 +314,34 @@ impl VMultiPen {
                 let _ = unsafe { CloseHandle(handle) };
                 continue;
             }
-
-            found = Some(handle);
-            break;
+            matched = true;
+            if !probe {
+                let _ = unsafe { CloseHandle(handle) };
+                break;
+            }
+            let mut pen = Self {
+                handle,
+                buf: [0u8; REPORT_BUF_LEN],
+            };
+            match pen.write_pen(&OUT_OF_RANGE) {
+                Ok(()) => {
+                    found = Some(pen);
+                    break;
+                }
+                // Dropping `pen` closes the handle.
+                Err(VMultiError::Win32(e)) => rejected = Some(e),
+                Err(_) => {}
+            }
         }
 
         let _ = unsafe { SetupDiDestroyDeviceInfoList(devinfo) };
 
-        let handle = found.ok_or(VMultiError::NotFound)?;
-        Ok(Self {
-            handle,
-            buf: [0u8; REPORT_BUF_LEN],
-        })
+        match (found, rejected) {
+            (Some(pen), _) => Ok(Some(pen)),
+            (None, _) if matched && !probe => Ok(None),
+            (None, Some(e)) => Err(VMultiError::Rejected(e)),
+            (None, None) => Err(VMultiError::NotFound),
+        }
     }
 
     /// Send one extended digitizer report. Pressure is clamped to
@@ -365,6 +426,17 @@ fn matches_vmulti_control(handle: HANDLE) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs Penflow's VMulti installed: `open` probes it and keeps it,
+    /// `present` sees it. The probe is an out-of-range report, so the
+    /// cursor doesn't move.
+    #[test]
+    #[ignore = "needs the VMulti driver"]
+    fn open_probes_and_keeps_a_working_vmulti() {
+        assert!(VMultiPen::present());
+        let mut pen = VMultiPen::open().expect("open");
+        pen.write_pen(&OUT_OF_RANGE).expect("write after open");
+    }
 
     /// Serialise a known sample and verify the byte layout matches the
     /// VMulti / VoiDPlugins reference (Pack=1 sequential struct).

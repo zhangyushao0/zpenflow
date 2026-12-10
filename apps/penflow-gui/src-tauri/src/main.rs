@@ -195,7 +195,10 @@ async fn is_vdd_installed() -> bool {
 /// if devcon errored or the user blocked UAC).
 #[tauri::command]
 async fn is_vmulti_installed() -> bool {
-    tokio::task::spawn_blocking(|| penflow_core::inject::vmulti::VMultiPen::open().is_ok())
+    // `present`, not `open`: it writes nothing, so it can run during a
+    // session. Another driver's VMulti (Huion / Gaomon) counts as
+    // installed: installing ours would replace that driver's vmulti.sys.
+    tokio::task::spawn_blocking(penflow_core::inject::vmulti::VMultiPen::present)
         .await
         .unwrap_or(false)
 }

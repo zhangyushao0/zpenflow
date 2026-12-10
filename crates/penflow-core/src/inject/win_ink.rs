@@ -244,6 +244,13 @@ impl Win32Sink {
                 eprintln!("[inject] VMulti HID digitizer found — using VMulti path for pen");
                 Some(v)
             }
+            Err(e @ super::vmulti::VMultiError::Rejected(_)) => {
+                eprintln!(
+                    "[inject] VMulti probe: {e}. Another tablet driver (Huion / Gaomon) installed \
+                     its own VMulti; Penflow's isn't running. Using InjectSyntheticPointerInput for pen"
+                );
+                None
+            }
             Err(e) => {
                 eprintln!(
                     "[inject] VMulti probe: {e}; falling back to InjectSyntheticPointerInput \
@@ -297,7 +304,8 @@ impl Win32Sink {
                 );
                 self.vmulti = None;
                 Err(match first {
-                    crate::inject::vmulti::VMultiError::Win32(w) => EngineError::Win32(w),
+                    crate::inject::vmulti::VMultiError::Win32(w)
+                    | crate::inject::vmulti::VMultiError::Rejected(w) => EngineError::Win32(w),
                     crate::inject::vmulti::VMultiError::NotFound => {
                         EngineError::Win32(windows::core::Error::from_thread())
                     }
