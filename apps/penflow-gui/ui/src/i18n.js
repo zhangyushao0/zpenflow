@@ -66,6 +66,9 @@ const en = {
     penMissingBody:
         "Without it, drawing apps like Krita miss some strokes and positions are less precise. Windows asks for administrator permission once.",
     penFailed: "Pen driver install failed",
+    penOther: "Another tablet's driver is in the way",
+    penOtherBody:
+        "A driver for another tablet (Huion, Gaomon or similar; device {id}) took the place Penflow's pen driver needs. The pen still works through Windows' built-in pen input, but drawing apps like Krita may occasionally miss a stroke. If you no longer use that tablet: uninstall its driver in Settings → Apps, restart the PC, then click Install here. If you still use it, don't install: that tablet would stop working.",
     install: "Install",
     installing: "Installing…",
 
@@ -176,6 +179,9 @@ const zh = {
     penMissing: "笔驱动未安装",
     penMissingBody: "没有它，Krita 等绘图软件会漏掉一些笔画，位置也不够精确。安装时 Windows 会请求一次管理员权限。",
     penFailed: "笔驱动安装失败",
+    penOther: "其他数位板驱动占用了笔驱动的位置",
+    penOtherBody:
+        "电脑上装有其他数位板（高漫、绘王等，设备 {id}）的驱动，它占用了 Penflow 笔驱动的位置。现在笔改用 Windows 自带的方式输入，可以正常用，但 Krita 等绘图软件可能偶尔漏掉笔画。如果不再使用那块数位板：先在「设置 → 应用」里卸载它的驱动，重启电脑，再点这里的「安装」。如果还在用，就不要安装，否则那块数位板会无法使用。",
     install: "安装",
     installing: "正在安装…",
 

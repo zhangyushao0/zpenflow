@@ -187,20 +187,34 @@ async fn is_vdd_installed() -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the X9VoiD/vmulti-bin virtual HID digitizer is currently
-/// installed and reachable. The MSI installer's
-/// `PenflowInstallVmulti` custom action ships this driver at install
-/// time; this probe lets the GUI surface a "driver missing" banner +
-/// "Reinstall" button when that action failed (rare — typically only
-/// if devcon errored or the user blocked UAC).
+/// Whether Penflow's VMulti virtual HID digitizer is installed and
+/// reachable. The MSI installer's `PenflowInstallVmulti` custom action
+/// ships this driver at install time; this probe lets the GUI surface a
+/// "driver missing" banner + "Install" button when that action failed, or
+/// when another tablet driver's VMulti took its place
+/// ([`vmulti_other_driver`]).
 #[tauri::command]
 async fn is_vmulti_installed() -> bool {
-    // `present`, not `open`: it writes nothing, so it can run during a
-    // session. Another driver's VMulti (Huion / Gaomon) counts as
-    // installed: installing ours would replace that driver's vmulti.sys.
-    tokio::task::spawn_blocking(penflow_core::inject::vmulti::VMultiPen::present)
+    use penflow_core::inject::vmulti::{VMultiPen, VMultiPresence};
+    // `presence` writes nothing, so this can run during a session.
+    tokio::task::spawn_blocking(|| VMultiPen::presence() == VMultiPresence::Penflow)
         .await
         .unwrap_or(false)
+}
+
+/// The hardware ID of another tablet driver's VMulti device (Huion /
+/// Gaomon), when only that one is installed. It shares the service name
+/// and file name with Penflow's, so installing Penflow's replaces it: the
+/// GUI explains that instead of only offering the install.
+#[tauri::command]
+async fn vmulti_other_driver() -> Option<String> {
+    use penflow_core::inject::vmulti::{VMultiPen, VMultiPresence};
+    tokio::task::spawn_blocking(|| match VMultiPen::presence() {
+        VMultiPresence::Other(id) => Some(id),
+        _ => None,
+    })
+    .await
+    .unwrap_or(None)
 }
 
 /// Manually (re-)install the bundled VMulti driver with an elevated
@@ -606,6 +620,7 @@ fn main() -> std::process::ExitCode {
             is_vdd_installed,
             install_vdd,
             is_vmulti_installed,
+            vmulti_other_driver,
             install_vmulti,
             system_language_is_chinese,
             open_log_folder,
